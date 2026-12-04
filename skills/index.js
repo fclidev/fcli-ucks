@@ -20,24 +20,98 @@
 // Zero deps (node:fs, node:path, node:url).
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { join, dirname, isAbsolute } from "node:path";
+import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 /** Absolute dir of this uck (where default.md lives in the store). */
 const here = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_MD = join(here, "default.md");
 
-/** Expand a leading ~ to $HOME. */
-function resolve(p) {
+/**
+ * The store home — `<absolute home>/.f` — resolved by core's own rule, and
+ * never relative to the cwd.
+ *
+ * This used to be `join(process.env.HOME ?? "", ".f")` at three sites. With HOME
+ * unset or empty that is the RELATIVE path ".f", so every write landed inside
+ * whatever directory `f` happened to be run from — and core reads an
+ * f.config.json found by walking up from cwd as the PROJECT config, so one
+ * command in a source tree planted a config that silently changed which ucks
+ * every later command under that tree loads. Core fixed the same fault in
+ * src/config.ts (`fHome()` — absolute or throw); this is the uck-side half.
+ *
+ * It re-implements the rule rather than importing it because there is nothing to
+ * import: core's published bundle is a CLI with no exports (tsup builds
+ * src/index.ts, which exports nothing), and CONTRACT N4 forbids reaching into
+ * core's or another bucket's source tree by path. F_HOME is honoured first, so
+ * `F_HOME=<store> f …` selects the store for the uck exactly as it does for
+ * core, which is also what makes this testable.
+ */
+function storeDir() {
+  const override = process.env.F_HOME;
+  if (override) {
+    if (!isAbsolute(override)) {
+      throw new Error(`F_HOME must be an absolute path (got ${JSON.stringify(override)})`);
+    }
+    return override;
+  }
+  const rawHome = process.env.HOME;
+  if (rawHome !== undefined && rawHome.trim() === "") {
+    throw new Error(
+      "cannot resolve the home directory: $HOME is set but empty and the passwd " +
+        "entry is unavailable. Set HOME (or F_HOME) to an absolute path.",
+    );
+  }
+  let home = "";
+  try {
+    home = (homedir() ?? "").trim();
+  } catch {
+    home = "";
+  }
+  if (!home || !isAbsolute(home)) {
+    throw new Error(
+      `cannot resolve the home directory (got ${JSON.stringify(home)}); ` +
+        "set HOME or F_HOME to an absolute path",
+    );
+  }
+  return join(home, ".f");
+}
+
+/** The global config path, or null when no store home can be resolved.
+ *  null is a REASON, not a default: a caller must never fall back to a path
+ *  relative to the cwd, which is the fault this replaces. */
+function globalConfigPath() {
+  try {
+    return join(storeDir(), "f.config.json");
+  } catch {
+    return null;
+  }
+}
+
+/** Expand a leading ~ to the resolved home. Returns null if ~ cannot be
+ *  expanded — a relative result would be resolved against the cwd, which is
+ *  what this whole file used to do to the store. */
+function expandTilde(p) {
   if (typeof p === "string" && (p === "~" || p.startsWith("~/"))) {
-    return join(process.env.HOME ?? "", p.slice(1));
+    try {
+      const home = dirname(storeDir());
+      return p === "~" ? home : join(home, p.slice(2));
+    } catch {
+      return null;
+    }
   }
   return p;
 }
 
-/** Resolve the config file for a target: "project" | "global". */
+/** Expand a leading ~ to $HOME. */
+function resolve(p) {
+  return expandTilde(p);
+}
+
+/** Resolve the config file for a target: "project" | "global".
+ *  "global" returns null when the store home is unresolvable. */
 function resolveTarget(target) {
-  if (target === "global") return join(process.env.HOME ?? "", ".f", "f.config.json");
+  if (target === "global") return globalConfigPath();
   let dir = process.cwd();
   for (let i = 0; i < 6; i++) {
     const p = join(dir, "f.config.json");
@@ -48,7 +122,9 @@ function resolveTarget(target) {
 }
 
 function readDoc(path) {
-  if (!existsSync(path)) return {};
+  // null = no store home (see globalConfigPath). Treat it as an absent doc; the
+  // important part is that no caller turns it into a path under the cwd.
+  if (!path || !existsSync(path)) return {};
   return JSON.parse(readFileSync(path, "utf8"));
 }
 function writeDoc(path, doc) {
@@ -73,21 +149,33 @@ function findSkill(doc, name) {
 function ensureDefaultSkill() {
   if (!existsSync(DEFAULT_MD)) return;
   try {
-    const file = join(process.env.HOME ?? "", ".f", "f.config.json");
+    const file = globalConfigPath();
+    // No store home means no global config to seed. Say so on stderr and write
+    // NOTHING: before, this resolved to the relative ".f/f.config.json" and
+    // seeded the CURRENT WORKING DIRECTORY, on every command, which core then
+    // read back as the project config for that tree.
+    if (!file) {
+      console.error(
+        "f: skills: no store home (HOME unset or empty); skipping the default skill",
+      );
+      return;
+    }
     const doc = readDoc(file);
     const arr = skillsOf(doc);
     if (!arr.some((s) => s.name === "default")) {
       arr.push({ name: "default", path: DEFAULT_MD });
       writeDoc(file, doc);
     }
-  } catch {}
+  } catch (e) {
+    console.error(`f: skills: default skill not seeded (${e.message})`);
+  }
 }
 
 /** Read a skill's content string, or null if absent/missing.
  *  Supports both `path` (file pointer) and inline `content` strings. */
 function readSkillContent(s) {
   if (typeof s.content === "string") return s.content;
-  const p = resolve(s.path);
+  const p = expandTilde(s.path);
   if (!p || !existsSync(p)) return null;
   try {
     return readFileSync(p, "utf8");
@@ -160,6 +248,11 @@ function searchSkills(query, registry) {
 const skillsApi = {
   add(target, name, path) {
     const file = resolveTarget(target);
+    if (!file) {
+      throw new Error(
+        "no store home for the global config (HOME unset or empty); set HOME or F_HOME",
+      );
+    }
     const doc = readDoc(file);
     const arr = skillsOf(doc);
     const entry = { name, path: String(path) };
@@ -188,6 +281,8 @@ const skillsApi = {
     const uckSkills = uckExportedSkills(registry);
     const targets = target === "global" ? ["global"] : ["project", "global"];
     for (const t of targets) {
+      // resolveTarget("global") is null when there is no store home; readDoc
+      // turns that into an empty doc rather than a path under the cwd.
       for (const s of skillsOf(readDoc(resolveTarget(t)))) {
         if (seen.has(s.name)) continue;
         seen.add(s.name);
