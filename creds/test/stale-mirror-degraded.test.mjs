@@ -1,0 +1,218 @@
+// fclidev/fcli-ucks#18 — a served-from-stale-mirror `f creds get` exits 0, and the
+// warning it prints recommends `f creds forget`, which deletes the LAST COPY.
+//
+//   node --test creds/test/stale-mirror-degraded.test.mjs
+//
+// The store on our fleet box is mirror-only: vaultwarden no longer serves the
+// names, so every read falls back to the local mirror. Measured there:
+//
+//   $ f creds get gh-token-fcli --secrets >/dev/null 2>/tmp/e1; echo "rc=$?"; cat /tmp/e1
+//   rc=0
+//   f: provider 'vaultwarden' no longer has 'gh-token-fcli'; serving the last
+//     mirror (…) — run 'f creds forget gh-token-fcli' to stop
+//
+// Two consequences, and this file pins one claim each.
+//
+// (1) DEGRADED IS REPORTED AS SUCCESS. `rc == 0` is exactly how a script asks
+//     "is the credential store usable?". Our worker bootstrap has a six-check
+//     attestation gate whose credential check proves capability by the exit code
+//     of a creds read — so it certifies a mirror-only store as healthy and lets
+//     work proceed against a source of truth that no longer exists. That gate
+//     passed on the box this test was written on, with the rc=0 above as its own
+//     evidence. Note the CLI already distinguishes the strictly milder case: a
+//     name nobody has exits 1 ("no such cred"). The state where the authoritative
+//     copy is GONE is the one that reports success.
+//
+// (2) THE SUGGESTED REMEDY IS DESTRUCTIVE. `case "forget"` (creds/index.js) calls
+//     dropMirror(), which deletes the mirror entry — when the provider no longer
+//     has the name, that entry IS the credential, so following the advice is
+//     unrecoverable loss. `f creds get … --source` states the same degraded fact
+//     on stderr WITHOUT that advice, so the two paths must not disagree about how
+//     to tell an operator about one state.
+//
+// Fixture: the F_CREDS_FAKE_PROVIDER seam (providers.js, TEST-ONLY) with a
+// provider that HAS the name, then the same provider configured with
+// mirrorTtlSec: 0 so the mirror is never fresh and must be revalidated. The
+// provider is then made to stop serving the name (resolve -> null = a real miss,
+// the exact shape that produces the warning at providers.js:885). Nothing here
+// reaches a network or a real ~/.f.
+//
+// The three tests are deliberately order-dependent: (1) establishes the degraded
+// state, (2) pins its exit status, (3) compares the advice on the two surfaces
+// for the SAME state, so it cannot pass by weakening (1).
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+
+const here = path.dirname(path.resolve(import.meta.filename));
+const REAL_HOME = os.homedir();
+
+let pass = 0, fail = 0;
+const t = async (label, fn) => {
+  try { await fn(); pass++; console.log(`ok   ${label}`); }
+  catch (e) { fail++; console.log(`FAIL ${label}\n     ${String(e?.message ?? e).split("\n").join("\n     ")}`); }
+};
+
+// Isolation lesson shared with get-local.test.mjs / cli.test.mjs: the scratch
+// HOME must be neither under /tmp nor inside this bucket, because `f` clones a
+// uck store into any HOME lacking one and walks UP from cwd looking for a package
+// root — a temp dir inside the bucket makes the child run THIS tree's
+// package.json as its own project config.
+const TMP = fs.mkdtempSync(path.join(REAL_HOME, ".f-creds-stale-"));
+const SAFE_CWD = fs.mkdtempSync(path.join(os.tmpdir(), "f-creds-stale-run-"));
+fs.mkdirSync(path.join(TMP, ".f"), { recursive: true });
+
+const NAME = "stale-mirror-cred";
+const MIRROR_VALUE = "MIRROR-ONLY-VALUE";
+const PROV_NAME = "fakeprov";
+
+// The provider's behaviour is a file the child reads on every call, so it can
+// change between runs without restarting anything.
+const PROV_DIR = path.join(TMP, "prov");
+fs.mkdirSync(PROV_DIR, { recursive: true });
+const PROVIDER = path.join(PROV_DIR, "fake.js");
+const MODE = path.join(PROV_DIR, "mode.txt");
+const writeMode = (m) => fs.writeFileSync(MODE, m);
+fs.writeFileSync(PROVIDER, `import fs from "node:fs";
+const mode = () => { try { return fs.readFileSync(${JSON.stringify(MODE)}, "utf8").trim(); } catch { return "unknown"; } };
+export const credentialProvider = {
+  name: ${JSON.stringify(PROV_NAME)},
+  // "serving" -> holds the name; "dropped" -> no longer has it (a real miss)
+  resolve: async (name) => (name === ${JSON.stringify(NAME)} && mode() === "serving") ? ${JSON.stringify(MIRROR_VALUE)} : null,
+  status: async () => ({ ready: true, note: "test provider" }),
+};
+`);
+
+// providerConfig() returns {} with no ~/.f/f.config.json, which would make
+// askProviders() skip every provider and leave the ladder dead — so both the
+// provider AND a 0 TTL (never serve the mirror as "fresh") must be configured.
+fs.writeFileSync(path.join(TMP, ".f", "f.config.json"), JSON.stringify({
+  providers: { [PROV_NAME]: { enabled: true, mirrorTtlSec: 0 } },
+}) + "\n");
+
+const ENV = {
+  ...process.env,
+  HOME: TMP,
+  F_CREDS_FAKE_PROVIDER: PROVIDER,
+  // Belt and braces against a box-level real provider leaking into the fixture.
+  F_CREDS_FAKE_ONLY: "1",
+};
+
+const run = (args, { allowFail = false } = {}) => {
+  const r = spawnSync(process.execPath, [path.join(here, "run-command.mjs"), ...args], {
+    encoding: "utf8", env: ENV, cwd: SAFE_CWD, timeout: 30000, input: "",
+  });
+  const code = r.status ?? 1;
+  if (code !== 0 && !allowFail) {
+    throw new Error(`creds ${args.join(" ")} -> exit ${code}\n${(r.stderr ?? "").trim()}`);
+  }
+  return { code, out: r.stdout ?? "", err: r.stderr ?? "" };
+};
+
+/* ------------------------------------------------------- harness self-checks */
+// Without these, every assertion below could pass vacuously on a dead ladder.
+try {
+  run(["unlock", "test-pass", "--ttl", "600"]);
+  if (!fs.existsSync(path.join(TMP, ".f", ".creds-daemon"))) {
+    throw new Error(`daemon state file never appeared in ${TMP}/.f`);
+  }
+} catch (e) {
+  console.log(`FAIL could not start an isolated daemon: ${e.message}`);
+  fs.rmSync(TMP, { recursive: true, force: true });
+  fs.rmSync(SAFE_CWD, { recursive: true, force: true });
+  process.exit(1);
+}
+
+await t("(0a) harness: the fake provider is discovered", () => {
+  const r = run(["status"]);
+  assert.ok(r.out.includes(`providers: ${PROV_NAME}`),
+    `provider seam not live; \`f creds status\` printed:\n${r.out}${r.err}`);
+});
+
+await t("(0b) harness: the provider holds the name and the mirror is seeded", () => {
+  writeMode("serving");
+  const r = run(["get", NAME, "--secrets"]);
+  assert.equal(r.code, 0, `provider hit should exit 0. stderr: ${r.err}`);
+  assert.ok(r.out.includes(MIRROR_VALUE),
+    `expected the provider value on stdout, got: ${JSON.stringify(r.out)}`);
+  // The degraded state is defined as "a mirror exists and the provider no longer
+  // has the name", so the mirror must really be in the box before we flip modes.
+  const mirrorKey = `mirror:${NAME}`;
+  const local = run(["get", mirrorKey, "--local", "--secrets"], { allowFail: true });
+  assert.equal(local.code, 0,
+    `the mirror was never written — ${mirrorKey} is not in the box: ${local.err}`);
+  assert.ok(local.out.includes(MIRROR_VALUE),
+    `${mirrorKey} should hold the mirrored value, got: ${JSON.stringify(local.out)}`);
+});
+
+/* --------------------------------------------------------------------- tests */
+
+await t("(1) the degraded state is really reached: provider dropped the name, value served from the stale mirror", () => {
+  writeMode("dropped");
+  const r = run(["get", NAME, "--source", "--secrets"], { allowFail: true });
+  assert.equal(r.code, 0,
+    `(fixture) expected to reproduce the shipped rc=0 so (2) is a real assertion, got ${r.code}\nstderr: ${r.err}`);
+  assert.ok(r.out.includes(MIRROR_VALUE),
+    `(fixture) the degraded read must still serve the mirrored value; stdout: ${JSON.stringify(r.out)}`);
+  assert.match(r.err, /no longer has/i,
+    `(fixture) expected the "no longer has" warning; stderr: ${JSON.stringify(r.err)}`);
+  assert.match(r.err, /stale/,
+    `(fixture) --source should name the state as stale; stderr: ${JSON.stringify(r.err)}`);
+});
+
+// The claim of fclidev/fcli-ucks#18 (1). RED on current main: the read exits 0.
+await t("(2) a served-from-stale-mirror read is NOT reported as success (non-zero exit)", () => {
+  writeMode("dropped");
+  const r = run(["get", NAME, "--secrets"], { allowFail: true });
+  assert.notEqual(r.code, 0,
+    "`f creds get` on a stale-mirror read exited 0. Any script that tests `$?` " +
+    "to ask \"is the credential store usable?\" gets \"yes\" from a box whose " +
+    "authoritative copy is gone. stdout: " + JSON.stringify(r.out));
+  // A degraded read must stay legible: the value may still be served, but stdout
+  // must not be the only place the state is knowable. Fixing (2) by printing an
+  // error and dropping the value would break callers that legitimately use the
+  // last mirror, so pin the value here too.
+  assert.ok(r.out.includes(MIRROR_VALUE),
+    `a degraded read may still serve the mirror; stdout: ${JSON.stringify(r.out)}`);
+});
+
+// The claim of fclidev/fcli-ucks#18 (2). RED on current main: --source prints the
+// same degraded fact without the destructive suggestion, so the two surfaces
+// disagree — and the one that does suggest it recommends deleting the only copy.
+await t("(3) the stale-mirror warning does not advise deleting the last copy of the secret", () => {
+  writeMode("dropped");
+  const plain = run(["get", NAME, "--source", "--secrets"], { allowFail: true });
+  assert.match(plain.err, /no longer has/i, `(fixture) degraded state not reached: ${plain.err}`);
+
+  // `f creds forget <name>` -> dropMirror() (creds/index.js case "forget") -> the
+  // mirror entry is deleted. With no provider holding the name, that entry IS the
+  // credential. So the read path must not tell an operator to run it.
+  const forgetCmd = `f creds forget ${NAME}`;
+  const advised = (plain.err.match(/f creds forget/g) ?? []).length;
+  const sourceLine = (plain.err.split("\n").find((l) => l.includes("source:")) ?? "");
+  const warnLine = (plain.err.split("\n").find((l) => l.includes("no longer has")) ?? "");
+
+  // Two surfaces describe the same state; only one carries the deletion advice.
+  assert.equal(advised, 0,
+    "the stale-mirror read advises `" + forgetCmd + "` — which deletes the " +
+    "mirror, i.e. the LAST COPY of a secret no provider still has. It reads like " +
+    `cache eviction. warned: ${advised} time(s)\n` +
+    `  warning line: ${JSON.stringify(warnLine)}\n` +
+    `  source line : ${JSON.stringify(sourceLine)}`);
+  // Whatever wording replaces it must still point the operator somewhere useful:
+  // re-provisioning, not deletion.
+  assert.match(plain.err, /f creds set/i,
+    "a degraded read should point at re-provisioning (`f creds set <name>`) " +
+    `rather than at deletion. stderr: ${JSON.stringify(plain.err)}`);
+});
+
+/* ------------------------------------------------------------------ teardown */
+try { run(["lock", "--purge"], { allowFail: true }); } catch { /* best effort */ }
+fs.rmSync(TMP, { recursive: true, force: true });
+fs.rmSync(SAFE_CWD, { recursive: true, force: true });
+
+console.log(`\n${pass} passed, ${fail} failed`);
+if (fail) process.exitCode = 1;
