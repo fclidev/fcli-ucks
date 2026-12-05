@@ -113,6 +113,15 @@ wrong:
 - **A stale mirror is served with a warning, never silently** — and a provider *miss*
   never updates or deletes vault-sourced content. Only a live hit refreshes a mirror, so
   an outage cannot erase what the vault once gave you.
+- **"The provider no longer has it" is DEGRADED, not healthy** (`degraded: true`, and
+  `f creds get` exits **4**). It means the mirror on its way to you is the LAST COPY:
+  every reachable provider said "not mine", so nothing can re-serve the value. Scripts
+  must not read `rc == 0` as "the store is usable" here — that is what exit 4 exists
+  for. The provider-*unreachable* case stays `mirror: "stale"` without `degraded` and
+  still exits 0: an outage is not a lost source of truth.
+- **Mirrors are the only copy in exactly that state, so `forget` is destructive there.**
+  `f creds forget <name>` drops the mirror; if no provider still has the name, that was
+  the credential. Re-provision with `f creds set <name>` first.
 
 Config lives in `f.config.json` under `providers` (`enabled`, `mirrorTtlSec`,
 `missTtlSec`, per-provider overrides). See the `f-vaultwarden` skill for the

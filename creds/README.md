@@ -103,6 +103,10 @@ Rules that decide what an operator sees when something breaks:
   server on every invocation. `--no-cache` resets one name; `f creds forget` clears them.
 - **Mirrors are copies of secrets.** `f creds rm mirror:<name>` is a real secret
   deletion, and `f creds ls` shows them.
+- **A degraded mirror (no provider has the name any more) exits `f creds get` with 4 and
+  carries `degraded: true`** — the mirror being served is the LAST COPY, so `forget`
+  would delete the credential. Provider *unreachable* is the milder case: `stale`, no
+  `degraded`, exit 0 unchanged.
 - **A stale mirror is served with a warning, never silently**, and a provider *miss*
   never updates or deletes vault-sourced content — only a live hit refreshes a mirror.
 - **Source affinity**: a mirror records which provider produced it, so a multi-provider

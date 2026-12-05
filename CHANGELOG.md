@@ -4,6 +4,39 @@ All notable changes to the default uck bundle.
 
 ## [Unreleased]
 
+### Fixed
+- **`creds`: a served-from-stale-mirror `f creds get` no longer reports success, and no
+  longer advises deleting the last copy of the secret** (issue #18). When every
+  reachable provider answers "not mine" but a local mirror exists, the mirror IS the
+  credential — the authoritative copy is gone. Three things were wrong together:
+  1. **exit status.** The read printed the token and exited 0. `rc == 0` is exactly how a
+     script asks "is the credential store usable?", so health checks certified a
+     mirror-only store as healthy — a fleet worker's six-check bootstrap attestation
+     passed on a box whose every name was mirror-only. The strictly milder case (a name
+     nobody has) already exits 1, so reporting the worse state as success was backwards.
+     `resolveViaProvider` now returns `degraded: true` on exactly that result, `get`
+     exits **4** (1 is "no such cred", 3 is "locked" — a caller must be able to tell
+     "absent" from "present but unbacked"), and `lookupCred` carries `degraded` on its
+     return value so in-process callers can test it instead of string-matching stderr.
+     The value is still printed: a degraded read is usable, it is not a failure to
+     serve, it is a failure to call it healthy.
+  2. **the suggested remedy destroyed the thing it complained about.** The warning said
+     `run 'f creds forget <name>' to stop`, and `case "forget"` → `dropMirror()` deletes
+     the mirror. On a mirror-only store that is the LAST COPY: unrecoverable, since no
+     provider can re-serve it. The wording now states what is at risk and points at
+     `f creds set <name>` (re-provision) instead.
+  3. **the two surfaces disagreed about one state.** `--source` reported `stale` without
+     the advice; both now carry the same wording.
+
+  `mirror: "stale"` **without** `degraded` is deliberately still exit 0: that is the
+  provider-*unreachable* case, and an outage is not a lost source of truth. Folding the
+  two together would turn every vault hiccup into a hard failure for every caller that
+  obeys the flag. `f creds lookup` exit codes are unchanged — it is the internal
+  resolution path other ucks call, and making it fail would break callers that
+  legitimately use the last mirror; it reports the state via `source`/`degraded`.
+  New test: `creds/test/stale-mirror-degraded.test.mjs` (RED on b268cad: 2 of its
+  3 claims fail; green after the fix, with the other 128 creds assertions unchanged).
+
 ### Documentation
 - **`uck`: `f uck new` and `f uck check` are now documented** (issue #4). They were
   implemented and working but appeared only in the `f uck` usage string. `uck/SKILL.md`
