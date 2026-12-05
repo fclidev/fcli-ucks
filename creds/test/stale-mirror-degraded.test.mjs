@@ -150,17 +150,29 @@ await t("(0b) harness: the provider holds the name and the mirror is seeded", ()
 
 /* --------------------------------------------------------------------- tests */
 
-await t("(1) the degraded state is really reached: provider dropped the name, value served from the stale mirror", () => {
+await t("(1) the degraded state is really reached: the provider dropped the name and the value still comes from the mirror", () => {
+  // This test pins the STATE; test (2) pins its exit status. Hard-coding the
+  // shipped rc=0 here would make the file self-contradictory the moment (2)
+  // passes, which is the wrong kind of red. What (1) has to establish is that
+  // the degraded branch actually ran: the provider was reached and answered
+  // "not mine", and the value on stdout came from the mirror rather than from a
+  // live hit. A dead provider ladder produces a plain miss instead, so the
+  // warning wording is what separates the two — and (2)/(3) would be vacuous
+  // without that separation.
   writeMode("dropped");
   const r = run(["get", NAME, "--source", "--secrets"], { allowFail: true });
-  assert.equal(r.code, 0,
-    `(fixture) expected to reproduce the shipped rc=0 so (2) is a real assertion, got ${r.code}\nstderr: ${r.err}`);
   assert.ok(r.out.includes(MIRROR_VALUE),
     `(fixture) the degraded read must still serve the mirrored value; stdout: ${JSON.stringify(r.out)}`);
   assert.match(r.err, /no longer has/i,
-    `(fixture) expected the "no longer has" warning; stderr: ${JSON.stringify(r.err)}`);
+    "(fixture) expected the \"no longer has\" warning, which only the revalidate-" +
+     " then-missed branch emits. A dead ladder prints \"no provider has\" instead," +
+     " which would make (2) and (3) vacuous. stderr: " + JSON.stringify(r.err));
   assert.match(r.err, /stale/,
-    `(fixture) --source should name the state as stale; stderr: ${JSON.stringify(r.err)}`);
+    `(fixture) --source must name the state as stale; stderr: ${JSON.stringify(r.err)}`);
+  assert.doesNotMatch(r.err, /no provider has/i,
+    "(fixture) \"no provider has\" means discovery found no provider at all, so the" +
+     " mirror was never revalidated and this is not the degraded state. stderr: " +
+     JSON.stringify(r.err));
 });
 
 // The claim of fclidev/fcli-ucks#18 (1). RED on current main: the read exits 0.
@@ -190,18 +202,24 @@ await t("(3) the stale-mirror warning does not advise deleting the last copy of 
   // `f creds forget <name>` -> dropMirror() (creds/index.js case "forget") -> the
   // mirror entry is deleted. With no provider holding the name, that entry IS the
   // credential. So the read path must not tell an operator to run it.
-  const forgetCmd = `f creds forget ${NAME}`;
-  const advised = (plain.err.match(/f creds forget/g) ?? []).length;
-  const sourceLine = (plain.err.split("\n").find((l) => l.includes("source:")) ?? "");
+  //
+  // Naming the command is not by itself the defect — SAYING "run it" is. So this
+  // asserts on the IMPERATIVE SHAPE (`run 'f creds forget …' to stop`), not on the
+  // string appearing. That distinction is load-bearing for the fix: a warning that
+  // mentions `forget` but stays silent about what it destroys would pass a naive
+  // "does it still say forget" test while inviting the same irreversible mistake.
+  // Hence three halves: not advised, the danger stated, and a non-destructive
+  // alternative offered.
+  const adviseRe = new RegExp(`(run|use|execute)[^\\n]*f creds forget ${NAME}`, "i");
   const warnLine = (plain.err.split("\n").find((l) => l.includes("no longer has")) ?? "");
 
-  // Two surfaces describe the same state; only one carries the deletion advice.
-  assert.equal(advised, 0,
-    "the stale-mirror read advises `" + forgetCmd + "` — which deletes the " +
-    "mirror, i.e. the LAST COPY of a secret no provider still has. It reads like " +
-    `cache eviction. warned: ${advised} time(s)\n` +
-    `  warning line: ${JSON.stringify(warnLine)}\n` +
-    `  source line : ${JSON.stringify(sourceLine)}`);
+  assert.ok(!adviseRe.test(plain.err),
+    "the stale-mirror read advises `f creds forget " + NAME + "` — which deletes " +
+    "the mirror, i.e. the LAST COPY of a secret no provider still has. Wording it " +
+    `as "run … to stop" reads like cache eviction. stderr: ${JSON.stringify(plain.err)}`);
+  assert.match(warnLine, /only remaining copy|delete it for good|only copy/i,
+    "the warning must state what is at risk, so a reader who reaches for `forget` " +
+    `from memory knows what they are about to delete. warning line: ${JSON.stringify(warnLine)}`);
   // Whatever wording replaces it must still point the operator somewhere useful:
   // re-provisioning, not deletion.
   assert.match(plain.err, /f creds set/i,
