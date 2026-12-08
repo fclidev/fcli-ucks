@@ -4,6 +4,41 @@ All notable changes to the default uck bundle.
 
 ## [Unreleased]
 
+## [0.4.3]
+
+### Fixed
+- **`creds`: a `f creds get` served from a stale mirror no longer reports success, and no
+  longer advises deleting the last copy of the secret.** When every reachable provider answers
+  "not mine" but a local mirror exists, that mirror IS the credential. Two faults compounded:
+  the read exited **0**, so anything asking "is the store usable?" with `$?` certified a
+  mirror-only store healthy (a fleet worker's six-check bootstrap attestation passed on a box
+  whose every name was mirror-only), while the strictly milder case -- a name nobody has at all
+  -- already exited 1. And the warning said `run 'f creds forget <name>' to stop`, where
+  `case "forget"` -> `dropMirror()` deletes the mirror: on a mirror-only store that is the last
+  copy, unrecoverable, since no provider can re-serve it.
+  `resolveViaProvider` now returns `degraded: true` on exactly that result, `f creds get` exits
+  **4** (1 is "no such cred", 3 is "locked" -- "absent" and "present but unbacked" must be
+  distinguishable), and the advice points at `f creds set` (re-provision). The value is still
+  printed: a degraded read is usable, it is a failure to call it healthy, not a failure to serve.
+  `mirror: "stale"` WITHOUT `degraded` stays exit 0 -- that is the provider-*unreachable* case,
+  and folding the two together would make every vault outage a hard failure.
+  `f creds lookup` exit codes are unchanged (it is the internal path other ucks call); it reports
+  the state via `source`/`degraded`.
+- **`creds`: `providers --dump` works.** It was a dead flag: the handler read it off `pos`, but
+  the unknown-flag guard runs BEFORE the switch and rejected `--dump` first, and `--dump` was
+  never pushed to `pos` either -- so the documented machine contract was unreachable from any
+  caller. `--json` is the same contract; bare `providers` stays human-readable.
+
+### Added
+- **SKILL.md for `config`, `search`, `skills`, `v`.** Four ucks had none, so `f skills ls` could
+  not surface them and nothing explained a JSONPath editor over the file people otherwise
+  hand-edit. Verbs were checked against each uck's `register()` case labels, not against a
+  usage string.
+- **CI: `scripts/check.mjs` + `.github/workflows/check.yml`.** Every tracked source file must
+  parse and every uck dir must look like a uck (an `index.js` exporting `register()`, a
+  `package.json` with `"type": "module"`). Offline and dependency-free, so the gate cannot go red
+  on a network hiccup; missing SKILL.md is a warning, not a failure. Non-vacuity measured: green
+  on main, red on an injected syntax error, green again on revert.
 ### Fixed
 - **`creds`: a served-from-stale-mirror `f creds get` no longer reports success, and no
   longer advises deleting the last copy of the secret** (issue #18). When every

@@ -1,7 +1,7 @@
 {
   "name": "@fcli.dev/ucks",
-  "version": "0.4.2",
-  "description": "Default ucks for f (fcli) — the bundle that f installs into the store",
+  "version": "0.4.3",
+  "description": "Default ucks for f (fcli) \u2014 the bundle that f installs into the store",
   "type": "module",
   "files": [
     "dist"
