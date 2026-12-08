@@ -838,6 +838,18 @@ export function clearMirrorSource(key) {
  *                                `staleOnProviderError` is set, which is not the
  *                                default: an unreachable vault is worth hearing
  *                                about rather than silently serving old secrets)
+ *
+ * Every mirror-serving branch marks its result `mirror: "fresh" | "stale"`, and a
+ * mirror the providers no longer stand behind additionally carries
+ * `degraded: true` (fclidev/fcli-ucks#18). Degraded means: the value on its way to
+ * the caller is the LAST LOCAL COPY, because every reachable provider answered
+ * "I don't have that name" while a mirror exists. Callers must be able to test
+ * that without scraping the warning string — `f creds get` exits non-zero on it,
+ * so a script asking "is the credential store usable?" via `$?` cannot read a
+ * mirror-only store as healthy. `mirror: "stale"` WITHOUT `degraded` is the milder
+ * outage case (provider unreachable), which stays exit-0 on purpose: an outage is
+ * not a lost source of truth, and folding the two together would turn every vault
+ * hiccup into a hard failure in every caller that obeys the flag.
  * @param store.getCred   read a key raw (no provider fallback)
  * @param store.setMirror (key, value, ttlMs) -> store a mirror
  * @param store.isFresh   (mirrorKey, ttlSec) -> is that mirror still fresh?
@@ -882,7 +894,15 @@ export async function resolveViaProvider(name, { getCred, setMirror, isFresh, is
       }
       if (res.miss) {
         const cached = recordMiss(name, res.probes);
-        return { value: mirrored, mirror: "stale", provider: src, warning: `provider '${src}' no longer has '${name}'; serving the last mirror${cached ? "" : " (another provider was unreachable, so this name is not negative-cached)"} — run 'f creds forget ${name}' to stop` };
+        // Do NOT suggest `f creds forget <name>` here: this is the one state where
+        // the mirror IS the credential. The provider no longer has the name, so
+        // case "forget" -> dropMirror() would delete the last copy and nothing can
+        // re-serve it. The advice must point at re-provisioning instead.
+        // `degraded: true` is the machine-testable flag for this state
+        // (fclidev/fcli-ucks#18) — `mirror: "stale"` alone is not enough, because
+        // an unreachable provider also yields a stale mirror (below) and callers
+        // that treat degraded as fatal must not kill the outage path.
+        return { value: mirrored, mirror: "stale", degraded: true, provider: src, warning: `provider '${src}' no longer has '${name}'; serving the last mirror${cached ? "" : " (another provider was unreachable, so this name is not negative-cached)"}. This mirror is the ONLY remaining copy: 'f creds forget ${name}' would delete it for good. Re-provision the authoritative value with 'f creds set ${name}'` };
       }
       // Unreachable: keep serving the last known-good mirror rather than
       // failing over to a different store for the same name.
@@ -895,7 +915,9 @@ export async function resolveViaProvider(name, { getCred, setMirror, isFresh, is
   if (res.miss) {
     recordMiss(name, res.probes);
     if (mirrored != null && mirrored !== "") {
-      return { value: mirrored, mirror: "stale", warning: `no provider has '${name}'; serving the last mirror (run 'f creds forget ${name}' to stop)` };
+      // Same rule as above: no deletion advice on the state where the mirror is
+      // the only copy, and `degraded: true` for machine-readable degradedness.
+      return { value: mirrored, mirror: "stale", degraded: true, warning: `no provider has '${name}'; serving the last mirror. This mirror is the ONLY remaining copy: 'f creds forget ${name}' would delete it for good. Re-provision the authoritative value with 'f creds set ${name}'` };
     }
     return res;
   }

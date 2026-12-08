@@ -229,7 +229,9 @@ export async function lookupCred(name, opts = {}) {
     });
     if (res.value != null) {
       // A stale mirror is still the answer, but say so — callers print `source`.
-      return { value: res.value, source: res.mirror ? `mirror (${res.mirror})` : `${res.provider}:${name}`, warning: res.warning };
+      // `degraded` rides along so in-process callers (f gh, f fj, other ucks)
+      // can test the state instead of string-matching the warning.
+      return { value: res.value, source: res.mirror ? `mirror (${res.mirror})` : `${res.provider}:${name}`, warning: res.warning, degraded: res.degraded === true };
     }
     if (res.error) return { error: `provider '${res.provider}' failed: ${res.error}` };
     if (res.none) return { missing: true, note: res.note };
@@ -2035,6 +2037,24 @@ export function register(ctx) {
                 src = r.mirror ? `vault:${mirrorName(MIRROR_PREFIX + name)} (${r.mirror}${r.warning ? ", " + r.warning : ""})`
                   : `${r.provider}:${name}${r.mirrored ? " (mirrored)" : ""}`;
                 if (r.warning) process.stderr.write(`f: ${r.warning}\n`);
+                // A DEGRADED read is not a success (fclidev/fcli-ucks#18).
+                // `degraded` is set by resolveViaProvider only when every
+                // reachable provider answered "not mine" and we are serving the
+                // last local mirror, so unlike `mirror === "stale"` it does not
+                // also fire on a plain provider outage.
+                //
+                // Why non-zero: `rc == 0` is how a script asks "is the credential
+                // store usable?", and the fleet worker bootstrap proves its
+                // credentials by exactly that test - so exit 0 here certifies a
+                // mirror-only store as healthy. The milder case already exits 1
+                // ("no such cred"), so reporting the worse one as success is
+                // backwards.
+                //
+                // 4, not 1: 1 means "no such cred" and 3 means "locked"; a caller
+                // must tell "absent" from "present but no longer backed by a
+                // provider". process.exitCode, not process.exit(): the value
+                // printed above flushes through the same path every other get uses.
+                if (r.degraded) process.exitCode = 4;
               }
             }
 
@@ -2530,8 +2550,18 @@ function usage(msg) {
       "                                     provider now (refuses to serve a stale mirror)\n" +
       "    --source                         print provenance to stderr\n" +
       "    --no-cache                       ignore/clear the negative cache first\n" +
+      "                                    get exit codes: 0 served from the box or\n" +
+      "                                     a provider; 4 DEGRADED - served from\n" +
+      "                                     the last mirror because no provider\n" +
+      "                                     has the name (the value IS printed, but\n" +
+      "                                     nothing backs it any more); 1 no such\n" +
+      "                                     cred; 3 locked\n" +
       "  forget [name...]                drop provider mirror(s) + negative cache\n" +
-      "                                    (no args = all mirrors)\n" +
+      "                                    (no args = all mirrors). MIRRORS ARE\n" +
+      "                                    SECRETS: when a provider no longer has\n" +
+      "                                    a name its mirror is the ONLY copy and\n" +
+      "                                    forget deletes it for good - re-provision\n" +
+      "                                    with `set` first\n" +
       "  request <name> [--timeout sec]  block until the cred is set elsewhere,\n" +
       "                                    then print it (default 300s; also waits\n" +
       "                                    for unlock if the daemon is locked;\n" +
