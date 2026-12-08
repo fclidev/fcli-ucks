@@ -4,6 +4,29 @@ All notable changes to the default uck bundle.
 
 ## [Unreleased]
 
+## [0.4.2]
+
+### Changed
+- **`providers` is no longer a uck — it is now `f creds providers`** (`53aa48a`,
+  `315d902`). Provider discovery runs inside the creds uck, so the bundle ships six
+  ucks (`config creds search skills uck v`) where 0.4.1 shipped seven. Any caller of
+  `f providers` must move to `f creds providers`; the standalone command is gone.
+- **`skills`: the store home resolves absolutely, never under the cwd** (`b268cad`).
+  A relative `HOME`/`F_HOME` put the store inside the current directory; it now
+  resolves against the account home and refuses a relative root.
+- **`lib/` is gone from the bundle** (`4703104`, `16e9a8d`). No uck ever imported it:
+  `lib/creds-error.js` had no importer and `lib/uckmain.js` was reachable only through
+  `providers`' own vendored copy, so the whole shared-runtime layer shipped dead files.
+  The probe-entry guard is now an implied contract (CONTRACT.md §P4). `manifest.json`
+  no longer declares `shared`.
+
+### Added
+- **Per-uck npm packages** (`@fcli.dev/<uck>`, `554f809` et seq.). NOTE: those are
+  published separately at 0.4.3 and are NOT usable as `f` uck sources — their tarballs
+  are flat (`index.js` at the package root) while the loader enumerates a bucket's
+  *child* directories (`f` `src/store.ts:158`), so such a bucket installs and registers
+  nothing, silently. The bundle remains the supported npm source.
+
 ### Documentation
 - **`uck`: `f uck new` and `f uck check` are now documented** (issue #4). They were
   implemented and working but appeared only in the `f uck` usage string. `uck/SKILL.md`
