@@ -1,6 +1,46 @@
-# Changelog
+## [Unreleased]
 
-All notable changes to the default uck bundle.
+### Fixed
+
+- **`creds`: a redacted `f creds get` can no longer be consumed as a value.** Without
+  `--secrets` the command printed the fixed string `[redacted — pass --secrets to reveal]`
+  on **stdout** and exited **0** — the same channel, the same exit code and the same
+  plausible-string shape as a real credential. Two consequences were measured, not
+  theorised: piping `f creds get X` into a config stored that prose as a live credential
+  (every consumer then died on the em-dash, code 8212), and a caller that noticed the
+  string was not a token concluded the credential was **revoked** and escalated a dead end
+  against a healthy store — while `--raw` made it worse by promising bytes and returning
+  the identical prose at exit 0.
+  A redacted read is now a **verdict, not a value**: stdout is **empty**, stderr says
+  `REDACTED ... NOT missing, NOT revoked`, and the exit code is **5**. `get` also **refuses
+  `--raw` by name** instead of silently ignoring it (`--raw` is a `lookup` flag and must not
+  become a redaction override — `--secrets` is the only way to see a secret, CONTRACT.md
+  N17). `--secrets` is unchanged: exit 0, value on stdout. `get` exit codes are now
+  `0` printed, `5` redacted, `4` degraded, `1` no such cred, `3` locked.
+  **Breaking for scripts** that treated a bare `f creds get` as a value source: they now
+  see empty stdout and 5, which is the bug being fixed, not a new failure. Pass `--secrets`.
+- **`creds`: a closed reader no longer turns a command into a node crash.** With stdout
+  piped, `process.stdout` IS a `net.Socket`, so when the READER hangs up the pipe reaches
+  EOF while our write end stays open, and the next flush reports `EPIPE` as an **unhandled
+  'error' event**: an uncaught exception, a page of node internals on stderr and rc=1.
+  Which commands, measured on 0.4.3 with `(f creds X 2>err | head -1) >/dev/null` — it is
+  the commands that write **two or more** lines, because the second write lands after
+  `head` has hung up: `status` (1061 bytes of node frames), `ls` (1061) and `providers`
+  (1088) all crash; single-write commands (`get`, `has`) do not. rc=1 plus a node stack is
+  exactly how "the credential store is broken" looks, so a closed pipe manufactured a false
+  outage report — the same failure family as the placeholder above: an exit code and an
+  output channel a caller cannot read correctly.
+  The guard is an `error` listener installed in `run()` and exposed as
+  `credsApi.installPipeGuards()`, and it exits **0**: a closed reader is not a failure of
+  the command, the answer went exactly as far as the reader wanted (the coreutils
+  convention). Measured, not assumed — a `try/catch` around `process.stdout.write` **cannot
+  catch this**: with the reader gone the synchronous write returns normally and the EPIPE
+  arrives later as a stream event. A mutant with the `try/catch` deleted left the whole
+  suite green; a mutant with only the listener removed went red. So there is no
+  `try/catch`, and the guard is a listener rather than a wrapper. Installed from `run()`,
+  never at module load, because CONTRACT.md N3 keeps `index.js` side-effect free for
+  commands that never run this uck.
+ notable changes to the default uck bundle.
 
 ## [Unreleased]
 
