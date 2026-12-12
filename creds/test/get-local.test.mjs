@@ -188,11 +188,22 @@ await t("(7) get <local cred> --local still prints the value", () => {
   assert.equal(r.out.trim(), "local-value");
 });
 
-await t("(8) get <local cred> --local is redacted without --secrets", () => {
-  const r = run(["get", "src-local", "--local"]);
-  assert.equal(r.code, 0);
-  assert.match(r.out, /redacted/);
+await t("(8) get <local cred> --local without --secrets prints NOTHING and exits 5 (REDACTED)", () => {
+  // Rewritten for the new contract. This assertion used to require `code === 0`
+  // and `out` to match /redacted/ — that IS the bug: a hidden secret was being
+  // delivered as a printable 37-char string on the answer channel with a success
+  // code, which a caller cannot tell apart from a real token. The value must not
+  // leak, and now the placeholder must not leak either: stdout is EMPTY.
+  const r = run(["get", "src-local", "--local"], { allowFail: true });
+  assert.equal(r.code, 5, `redaction must exit 5, got ${r.code}`);
+  assert.equal(r.out, "", `stdout must be empty when redacted, got ${JSON.stringify(r.out)}`);
   assert.ok(!r.out.includes("local-value"), "the value must not leak without --secrets");
+  assert.match(r.err, /REDACTED/, "stderr must say the result is redacted");
+  assert.match(r.err, /NOT missing, NOT revoked/, "exit 5 must be explained, not guessed at");
+  // The same read WITH --secrets is still exit 0 and still prints the value.
+  const s = run(["get", "src-local", "--local", "--secrets"]);
+  assert.equal(s.code, 0);
+  assert.equal(s.out.trim(), "local-value");
 });
 
 await t("(6) get --local --source still prints a provenance line", () => {
