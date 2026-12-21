@@ -24,6 +24,107 @@ const LOCKFILE = path.join(F, ".creds-daemon");
 const DAEMON = path.join(__dirname, "daemon.js");
 const DEFAULT_TTL = 600; // 10 min
 
+// Exit codes `get` can produce, and their meanings. They are a published contract
+// (see usage() and SKILL.md), so each one must stay distinguishable:
+//   0 served from the box or a provider, value printed (--secrets)
+//   1 no such cred / provider failure
+//   3 locked store
+//   4 DEGRADED — served from the last mirror, nothing backs it any more
+//   5 REDACTED — the cred EXISTS and resolved, but --secrets was not passed, so
+//     nothing was printed. Added because a redacted read used to exit 0 with a
+//     plausible string on stdout, which is how a live PAT got reported as revoked.
+const REDACTED_EXIT = 5;
+
+/* --------------------------------------------------------- broken-pipe safety */
+/*
+ * THE BUG. When stdout is a PIPE, `process.stdout` IS a `net.Socket` (verified:
+ * `process.stdout instanceof net.Socket === true`). So when the READER hangs up —
+ * `f creds status | head -1`, a harness that closes after one chunk, a caller that
+ * dies — the pipe reaches EOF while our write end stays open, and the next flush
+ * reports `EPIPE` on that Socket. An 'error' event with no listener is an
+ * UNHANDLED exception: a raw node stack, exit 1, and (the stack lands on stderr) a
+ * caller that merges 2>&1 gets a page of node internals where it expected one
+ * line. Measured on 0.4.3 at `case "status"`, the `providers: <name>` write, which
+ * is the one write that lands AFTER `head` has already hung up: 1061 bytes of node
+ * frames and rc=1 from `f creds status | head -1`.
+ *
+ * For a credential CLI that is not cosmetic. rc=1 plus a node stack is exactly how
+ * "the store is broken" looks, so a closed pipe manufactures a false outage report —
+ * the same failure family as the redaction placeholder fixed beside it: an exit code
+ * and an output channel that a caller cannot read correctly.
+ *
+ * THE FIX, and where it came from. A closed reader is a NORMAL outcome for a CLI,
+ * not a failure of the command: the answer went exactly as far as the reader wanted
+ * to read. So the listener below exits **0** with no stack — the coreutils
+ * convention — for both streams, because a diagnostic that could not be delivered
+ * does not change the command's verdict either.
+ *
+ * What did NOT work, so nobody re-adds it: a `try/catch` around
+ * `process.stdout.write`. Measured, not assumed — with the reader gone the
+ * synchronous write returns NORMALLY and the EPIPE is delivered later as a stream
+ * 'error' event, so the catch never fires. A mutant with the try/catch deleted left
+ * every assertion in creds/test/redaction-not-a-value.test.mjs green; a mutant with
+ * ONLY this listener removed went red. That asymmetry is why there is no try/catch
+ * here, and why the guard is a listener and not a wrapper.
+ *
+ * `startDaemon` keeps its own `child.stdin.on("error")`: that is a different stream
+ * (the daemon's stdin, a pipe we created) and a different, already-handled EPIPE.
+ */
+/**
+ * Write a line of the ANSWER. A closed reader must never become a crash; the
+ * actual mechanism for that is installPipeGuards() below, which is why these two
+ * helpers are thin and why there is no try/catch here.
+ *
+ * A try/catch around `process.stdout.write` CANNOT catch this failure and was
+ * removed after being measured, not assumed: with the reader gone, the
+ * synchronous write returns normally and the EPIPE is delivered later, as an
+ * 'error' event on the stream. A mutant that deleted the try/catch entirely left
+ * every assertion in creds/test/redaction-not-a-value.test.mjs green, which is
+ * the proof that it guarded nothing. Keeping it would have been worse than
+ * dead code — it reads like a fix, so the next person would not look for one.
+ *
+ * The reason the crash was a crash at all: when stdout is a PIPE,
+ * `process.stdout` IS a `net.Socket`, so an 'error' event with no listener is an
+ * unhandled exception — a node stack on stderr and rc=1, which for a credential
+ * CLI is indistinguishable from "the store is broken".
+ */
+function writeOut(text) {
+  process.stdout.write(text);
+  return true;
+}
+
+function writeErr(text) {
+  process.stderr.write(text);
+  return true;
+}
+
+/**
+ * EPIPE on a stream is terminal: once the reader is gone, the pending write fails
+ * on the next tick and nothing can un-fail it. THIS LISTENER IS THE FIX.
+ *
+ * A closed reader is not a failure of the COMMAND — the answer went exactly as
+ * far as the reader wanted to read — so the process exits 0 with no stack and no
+ * node internals on stderr. That is the coreutils convention, and it is what
+ * `f creds status | head -1` deserves: a clean 0 instead of rc=1 plus a page of
+ * node frames that reads like a broken credential store.
+ *
+ * Installed from run() (and exposed on credsApi), NEVER at module load:
+ * CONTRACT.md N3 keeps `index.js` side-effect free because it is imported at f
+ * startup for EVERY command, including commands that never run this uck, and an
+ * unconditional `process.stdout.on("error")` at import time would attach a
+ * listener to the parent process' stdout for a uck that was never invoked.
+ */
+let pipeGuardsInstalled = false;
+function installPipeGuards() {
+  if (pipeGuardsInstalled) return;
+  pipeGuardsInstalled = true;
+  for (const stream of [process.stdout, process.stderr]) {
+    stream.on?.("error", (e) => {
+      if (e?.code === "EPIPE" || e?.code === "ERR_STREAM_DESTROYED") process.exit(0);
+    });
+  }
+}
+
 /* ------------------------------------------------ permanent file-based unlock */
 /*
  * `f creds unlock --permanent` keeps the store open indefinitely and supplies
@@ -289,7 +390,7 @@ async function autoUnlockPermanent() {
   const read = readUnlockKeyFile(keyFile);
   if (read.error) {
     const errs = clearPermanentUnlock();
-    process.stderr.write(
+    writeErr(
       `f: permanent unlock is unusable (${read.error}); removed the permanent-unlock marker.` +
       `${errs.length ? ` Could not remove it: ${errs.join("; ")}` : ""}\n`
     );
@@ -307,14 +408,14 @@ async function autoUnlockPermanent() {
     for (const s of [result.child?.stdout, result.child?.stderr, result.child?.stdin]) {
       try { s?.unref?.(); } catch {}
     }
-    process.stderr.write("f: unlocked permanently (key file)\n");
+    writeErr("f: unlocked permanently (key file)\n");
     return unlockedState();
   }
   // The key file no longer matches the box (restored backup? new store?). A
   // permanent unlock that cannot open the store is not a permanent unlock.
   const why = (result.stderr || "").trim().split("\n")[0] || result.announcement?.error || "daemon did not start";
   const errs = clearPermanentUnlock();
-  process.stderr.write(
+  writeErr(
     `f: permanent unlock failed (${why}); removed the permanent-unlock marker ` +
     `so the store stays locked until you unlock it by hand.` +
     `${errs.length ? ` Could not remove it: ${errs.join("; ")}` : ""}\n`
@@ -396,7 +497,7 @@ async function promptPasskey() {
     stdin.setRawMode(true);
     stdin.resume();
     stdin.setEncoding("utf8");
-    process.stderr.write("f: passkey: ");
+    writeErr("f: passkey: ");
     let buf = "";
     const cleanup = () => {
       stdin.removeListener("data", onData);
@@ -408,7 +509,7 @@ async function promptPasskey() {
       for (const c of s) {
         if (c === "\n" || c === "\r") {
           cleanup();
-          process.stderr.write("\n");
+          writeErr("\n");
           resolve(buf);
           return;
         }
@@ -416,7 +517,7 @@ async function promptPasskey() {
           if (buf.length) buf = buf.slice(0, -1);
         } else if (c === "\x03") {
           cleanup();
-          process.stderr.write("\n");
+          writeErr("\n");
           process.exit(1);
         } else {
           buf += c;
@@ -441,13 +542,13 @@ async function promptVisible(label) {
     stdin.setRawMode(true);
     stdin.resume();
     stdin.setEncoding("utf8");
-    process.stderr.write(label);
+    writeErr(label);
     let buf = "";
     const cleanup = (done) => {
       stdin.removeListener("data", onData);
       stdin.setRawMode(wasRaw ?? false);
       stdin.pause();
-      if (done) process.stderr.write("\n");
+      if (done) writeErr("\n");
     };
     const onData = (ch) => {
       const s = ch.toString();
@@ -490,7 +591,7 @@ function makeFillPrompt() {
   });
   let idx = 0;
   return async (label) => {
-    process.stderr.write(label);
+    writeErr(label);
     await done;
     const v = idx < lines.length ? lines[idx++] : "";
     return v;
@@ -565,13 +666,13 @@ async function startDaemon(passkey, ttl) {
 function reportUnlockFailure({ announcement, stderr }) {
   const why = (stderr || "").trim().split("\n")[0] || announcement?.error || "daemon did not start";
   if (/wrong passkey/i.test(stderr || "")) {
-    process.stderr.write(
+    writeErr(
       "f: wrong passkey — nothing was unlocked and nothing was written.\n" +
       "   The store is unchanged. If the passkey is genuinely lost, the entries\n" +
       "   are unrecoverable; restore a backup with: f creds restore <file>\n"
     );
   } else {
-    process.stderr.write(`f: could not unlock: ${why}\n`);
+    writeErr(`f: could not unlock: ${why}\n`);
   }
 }
 
@@ -581,7 +682,7 @@ async function unlock(passkeyArg, ttl, opts = {}) {
   // a wrong passkey serves `ls` fine and fails later on every `get`. Probe it.
   const live = await probeSocket(SOCKET);
   if (live) {
-    process.stderr.write(`f: already unlocked (${fmt(live.remainingMs)}${live.permanent ? ", permanent" : ""} left)\n`);
+    writeErr(`f: already unlocked (${fmt(live.remainingMs)}${live.permanent ? ", permanent" : ""} left)\n`);
     return true;
   }
   // A socket file whose daemon is gone (or whose key is bad) must be cleared,
@@ -605,7 +706,7 @@ async function unlock(passkeyArg, ttl, opts = {}) {
     const target = keyFile ?? UNLOCKKEY;
     if (!fs.existsSync(target)) {
       if (!opts.createKey) {
-        process.stderr.write(
+        writeErr(
           `f: no unlock key at ${target}. Create one with:\n` +
           `   f creds unlock --permanent   (writes the key, then unlocks)\n`
         );
@@ -615,14 +716,14 @@ async function unlock(passkeyArg, ttl, opts = {}) {
       // file we unlock with is the file we just verified is 0600 and non-empty.
       const created = createUnlockKey(target, opts.keyLabel ?? "f creds permanent unlock key");
       if (created.error) {
-        process.stderr.write(`f: ${created.error}\n`);
+        writeErr(`f: ${created.error}\n`);
         return false;
       }
-      process.stderr.write(`f: wrote unlock key ${target} (0600)\n`);
+      writeErr(`f: wrote unlock key ${target} (0600)\n`);
     }
     const read = readUnlockKeyFile(target);
     if (read.error) {
-      process.stderr.write(`f: ${read.error}\n`);
+      writeErr(`f: ${read.error}\n`);
       return false;
     }
     keyFromFile = read;
@@ -630,7 +731,7 @@ async function unlock(passkeyArg, ttl, opts = {}) {
 
   const passkey = passkeyArg ?? keyFromFile?.key ?? (await promptPasskey());
   if (!passkey) {
-    process.stderr.write("f: no passkey\n");
+    writeErr("f: no passkey\n");
     return false;
   }
   const effectiveTtl = permanent ? 0 : (ttl ?? DEFAULT_TTL);
@@ -646,7 +747,7 @@ async function unlock(passkeyArg, ttl, opts = {}) {
     writePermanentMarker(keyFromFile?.file ?? UNLOCKKEY, {
       source: passkeyArg ? "argument" : "key-file",
     });
-    process.stderr.write("f: unlocked permanently (no expiry). Revert with: f creds lock\n");
+    writeErr("f: unlocked permanently (no expiry). Revert with: f creds lock\n");
   }
   return true;
 }
@@ -679,7 +780,7 @@ function writePermanentMarker(keyFile, extra = {}) {
   } catch (e) {
     // The daemon is unlocked either way; a missing marker only costs auto-restart
     // after a crash, so say so rather than failing an unlock that worked.
-    process.stderr.write(`f: unlocked, but could not write ${UNLOCKMARK}: ${e.message}\n`);
+    writeErr(`f: unlocked, but could not write ${UNLOCKMARK}: ${e.message}\n`);
     return false;
   }
 }
@@ -708,15 +809,15 @@ function lock(opts = {}) {
     if (hadMarker) {
       // The marker is the only thing that makes this store auto-openable, so
       // removing it is the meaningful outcome even with no daemon to signal.
-      process.stderr.write(describe("f: no daemon was running; removed the permanent-unlock marker"));
+      writeErr(describe("f: no daemon was running; removed the permanent-unlock marker"));
     } else {
-      process.stderr.write("f: not unlocked\n");
+      writeErr("f: not unlocked\n");
       for (const f of [SOCKET, LOCKFILE]) try { fs.unlinkSync(f); } catch {}
     }
     return;
   }
   process.kill(lf.pid, "SIGTERM");
-  process.stderr.write(describe("f: locked"));
+  writeErr(describe("f: locked"));
 }
 
 /**
@@ -735,7 +836,7 @@ async function requireUnlocked() {
   let state = unlockedState();
   if (!state) state = await autoUnlockPermanent();
   if (!state) {
-    process.stderr.write("f: creds locked. Run `f creds unlock`\n");
+    writeErr("f: creds locked. Run `f creds unlock`\n");
     process.exit(1);
   }
   return state;
@@ -745,7 +846,7 @@ async function op(name, value) {
   const state = await requireUnlocked();
   const resp = await daemonCall({ op: name, name: value?.name, value: value?.value }, state.socket);
   if (!resp.ok) {
-    process.stderr.write(`f: ${resp.error}\n`);
+    writeErr(`f: ${resp.error}\n`);
     process.exit(1);
   }
   return resp;
@@ -841,7 +942,7 @@ const warnedDirs = new Set();
 function warnEmptyUckDir(dir, scanned) {
   if (warnedDirs.has(dir)) return;
   warnedDirs.add(dir);
-  process.stderr.write(
+  writeErr(
     `f creds: warning: ${dir} yielded 0 ucks (scanned ${scanned} entr${scanned === 1 ? "y" : "ies"})\n`,
   );
 }
@@ -919,15 +1020,15 @@ async function pack(targets, { as, force, dryRun } = {}) {
   }
 
   if (dryRun) {
-    for (const r of rows) process.stdout.write(`would pack\t${r.name}\t${r.bytes}${r.replace ? "\t(replaces existing)" : ""}\n`);
+    for (const r of rows) writeOut(`would pack\t${r.name}\t${r.bytes}${r.replace ? "\t(replaces existing)" : ""}\n`);
     return;
   }
 
   await daemonImport(items, state);            // atomic: all items or none
   if (!stdinOnly) await saveIndex(idx, state); // manifest after the data
-  for (const r of rows) process.stdout.write(`packed\t${r.name}\t${r.bytes}\n`);
-  if (mode) process.stdout.write(`packed\tmode\t${mode.toString(8)}\n`);
-  process.stdout.write(`ok\t${items.length} item(s)\n`);
+  for (const r of rows) writeOut(`packed\t${r.name}\t${r.bytes}\n`);
+  if (mode) writeOut(`packed\tmode\t${mode.toString(8)}\n`);
+  writeOut(`ok\t${items.length} item(s)\n`);
 }
 
 /** Build restore specs from argv. Handles `--all`, `<abs>`, `bare`, and
@@ -976,8 +1077,8 @@ async function unpack(args_, { force, dir } = {}) {
     if (!name) throw new Error("unpack - needs <name>");
     const key = looksLikePath(name) ? "file:" + path.resolve(expandTilde(name)) : name;
     const buf = await getBuf(key, state);
-    process.stdout.write(buf);
-    process.stderr.write(`f creds: wrote ${buf.length} bytes of '${key}' to stdout\n`);
+    writeOut(buf);
+    writeErr(`f creds: wrote ${buf.length} bytes of '${key}' to stdout\n`);
     return;
   }
 
@@ -1014,13 +1115,13 @@ async function unpack(args_, { force, dir } = {}) {
     if (p.exists) {
       const bak = `${p.dest}.bak`;
       fs.copyFileSync(p.dest, bak);
-      process.stdout.write(`backed-up\t${p.dest}\t${bak}\n`);
+      writeOut(`backed-up\t${p.dest}\t${bak}\n`);
     }
     fs.writeFileSync(p.dest, buf);
     if (mode != null) fs.chmodSync(p.dest, mode);
-    process.stdout.write(`restored\t${p.key}\t${p.dest}\t${buf.length}\n`);
+    writeOut(`restored\t${p.key}\t${p.dest}\t${buf.length}\n`);
   }
-  process.stdout.write(`ok\t${planned.length} file(s)\n`);
+  writeOut(`ok\t${planned.length} file(s)\n`);
 }
 
 /** List the manifest: terse rows, or full JSON with --json. */
@@ -1028,15 +1129,15 @@ async function filesLs({ json } = {}) {
   const state = await requireUnlocked();
   const idx = await loadIndex(state);
   const keys = Object.keys(idx);
-  if (json) { process.stdout.write(JSON.stringify(idx, null, 2) + "\n"); return; }
-  if (!keys.length) { process.stdout.write("(nothing packed — f creds files pack <path>)\n"); return; }
+  if (json) { writeOut(JSON.stringify(idx, null, 2) + "\n"); return; }
+  if (!keys.length) { writeOut("(nothing packed — f creds files pack <path>)\n"); return; }
   for (const k of keys) {
     const p = k.startsWith("file:") ? k.slice(5) : k;
     const e = idx[k] ?? {};
     const mode = typeof e.mode === "number" ? e.mode.toString(8) : "?";
-    process.stdout.write(`${p}\t${e.bytes ?? "?"}\t${mode}\t${e.packed ?? "?"}\n`);
+    writeOut(`${p}\t${e.bytes ?? "?"}\t${mode}\t${e.packed ?? "?"}\n`);
   }
-  process.stdout.write(`ok\t${keys.length} file(s)\n`);
+  writeOut(`ok\t${keys.length} file(s)\n`);
 }
 
 /**
@@ -1683,8 +1784,15 @@ export function register(ctx) {
       /** Human-readable unlock line, so a uck's status output cannot drift from
        *  what `f creds status` says about a permanent session. */
       describeStatus: () => describeUnlock(unlockedState()),
+      /** Install the stdout/stderr 'error' guards that keep a closed reader from
+       *  turning into an unhandled 'error' event. Exposed on credsApi (not just
+       *  called from run()) so a test can exercise the guard against THIS module
+       *  without running a command, and so a host that wants the protection at a
+       *  different point in its lifecycle can ask for it. Idempotent. */
+      installPipeGuards,
     },
     run: (argv, args, ctx) => {
+      installPipeGuards();
       // Provider discovery is THIS uck's own code (./providers.js), so there is
       // nothing to hand over: no ctx.registry lookup, no peer, no load-order
       // dependency, no `f providers --dump` child on the fast path. The old two
@@ -1712,6 +1820,7 @@ export function register(ctx) {
       let forceProvider = false;  // --vault: bypass local + mirror, ask providers now
       let showSource = false;     // --source: print provenance alongside the value
       let lookupRaw = false;      // --raw:   `lookup` prints the bare value
+      const rawIdx = [];          // index of every `--raw`, so `get` can refuse it
       let lookupEnv = null;       // --env V: `lookup` prints export V='value'
       let lookupShow = false;     // --show-value: `lookup` prints name + value
       let lookupFd = null;        // --fd N[wa]: write the raw value to inherited fd N
@@ -1779,6 +1888,7 @@ export function register(ctx) {
           noCache = true;
         } else if (a[i] === "--raw") {
           lookupRaw = true;
+          rawIdx.push(i);
         } else if (a[i] === "--show-value") {
           lookupShow = true;
         } else if (a[i] === "--env") {
@@ -1795,9 +1905,32 @@ export function register(ctx) {
           unknownFlags.push(a[i]);
         } else pos.push(a[i]);
       }
-      const redact = (value) =>
-        showSecrets ? String(value) : `[redacted — pass --secrets to reveal]`;
+      // There is deliberately NO `redact()` helper any more. It used to return a
+      // printable placeholder string, and a function whose name says "give me the
+      // value, maybe smaller" is how a hidden secret ended up on stdout at exit 0.
+      // Redaction is now a branch in `get` (exit REDACTED_EXIT, nothing on stdout)
+      // and `request` already confirmed on stderr without ever printing a placeholder.
       const [cmd, ...rest] = pos;
+      // `--raw` belongs to `lookup`, where it means "print the bare value instead of
+      // name<TAB>source". It was accepted globally, so on `get` it was parsed,
+      // stored and then never read: `f creds get --raw <name>` printed the redaction
+      // placeholder at exit 0, byte-identical to the bare command (measured on the
+      // shipped 0.4.3). A flag whose name promises bytes must not answer with prose
+      // and a success code, and it must not be promoted to a redaction override —
+      // `--secrets` is the only way to see a secret here (CONTRACT.md N17). So `get`
+      // refuses it by name instead of ignoring it.
+      if (cmd === "get" && rawIdx.length) {
+        // A one-liner with its own exit code, not `usage()`: the full usage block is
+        // ~5.7 KB and buries the one sentence that matters, which is how a correct
+        // refusal becomes the next "plausible garbage on stderr" complaint. 2 = bad
+        // invocation, consistent with the other argument-shape refusals below.
+        writeErr(
+          "f: --raw is a `lookup` flag, not a `get` flag. It does not reveal a secret and\n" +
+          `f:   never will — the only way to print a value is --secrets. Nothing was printed.\n` +
+          `f:   wanted bytes?  f creds lookup ${rest[0] ?? "<name>"} --raw\n`,
+        );
+        process.exit(2);
+      }
       if (unknownFlags.length) {
         // usage() ends in process.exit(1), so anything after it is unreachable —
         // pass the reason IN rather than writing it and expecting to set 2.
@@ -1855,15 +1988,15 @@ export function register(ctx) {
             break;
           case "status": {
             const s = unlockedState();
-            process.stdout.write(describeUnlock(s) + "\n");
+            writeOut(describeUnlock(s) + "\n");
             // Providers are part of the answer now: a missing cred may be living
             // in a vault the local store has never seen.
             try {
               const provs = await listProviders();
               const enabled = provs.filter((p) => p.name);
               if (!enabled.length) {
-                process.stdout.write("providers: none\n");
-                if (providerDiscoveryError()) process.stdout.write(`providers: discovery failed (${providerDiscoveryError()})\n`);
+                writeOut("providers: none\n");
+                if (providerDiscoveryError()) writeOut(`providers: discovery failed (${providerDiscoveryError()})\n`);
               } else {
                 for (const p of enabled) {
                   let note = "";
@@ -1874,11 +2007,11 @@ export function register(ctx) {
                       if (st?.hint) note += `\n  hint: ${st.hint}`;
                     } catch (e) { note = ` — status failed: ${e?.message ?? e}`; }
                   }
-                  process.stdout.write(`providers: ${p.name}${note}\n`);
+                  writeOut(`providers: ${p.name}${note}\n`);
                 }
               }
             } catch (e) {
-              process.stdout.write(`providers: probe failed (${e?.message ?? e})\n`);
+              writeOut(`providers: probe failed (${e?.message ?? e})\n`);
             }
             break;
           }
@@ -1927,7 +2060,7 @@ export function register(ctx) {
                 // nobody at the keyboard, and a prompt there is a hang. The
                 // prompt goes to stderr, where the secret cannot land.
                 if (explicitStdin) return usage("set needs a value (stdin was empty)");
-                process.stderr.write(`f: ${name} (input is a terminal; an empty line aborts): `);
+                writeErr(`f: ${name} (input is a terminal; an empty line aborts): `);
                 value = (await promptVisible("")) ?? "";
               } else {
                 value = (await readAllStdin()).replace(/\n$/, "");
@@ -1936,7 +2069,7 @@ export function register(ctx) {
             if (value === "") return usage("empty value — nothing stored (a secret of zero length is usually a mistake)");
             await op("set", { name, value });
             if (viaArgv) {
-              process.stderr.write(`f: note: the value was passed in argv, so any process could read it from \`ps\`; prefer: echo SECRET | f creds set ${name}\n`);
+              writeErr(`f: note: the value was passed in argv, so any process could read it from \`ps\`; prefer: echo SECRET | f creds set ${name}\n`);
             }
             // Dual-write: if a provider serves this name (it has a mirror or a live
             // entry), also write it there so the two sources of truth stay in sync.
@@ -1962,7 +2095,7 @@ export function register(ctx) {
                     wroteVault = owner.name;
                   }
                 } catch (e) {
-                  process.stderr.write(
+                  writeErr(
                     `f: wrote locally but the provider '${owner.name}' failed: ${e?.message ?? e}\n` +
                     `   the vault now holds the OLD value; the local entry is ahead of it.\n`
                   );
@@ -1975,7 +2108,7 @@ export function register(ctx) {
               }
             }
             clearMisses(name);
-            process.stdout.write(
+            writeOut(
               `set\t${name}${viaArgv ? "" : "\t(stdin)"}${wroteVault ? `\t+vault:${wroteVault}` : ""}\n`
             );
             break;
@@ -2004,9 +2137,9 @@ export function register(ctx) {
               // message matches `lookup --local`'s shape on purpose: the two
               // commands must not disagree about a miss.
               const r = await lookupCred(name, { localOnly: true });
-              if (r.locked) { process.stderr.write("f: creds locked\n"); process.exit(3); }
+              if (r.locked) { writeErr("f: creds locked\n"); process.exit(3); }
               if (r.value == null) {
-                process.stderr.write(`f: no such cred: ${name}\n`);
+                writeErr(`f: no such cred: ${name}\n`);
                 process.exit(1);
               }
               value = r.value;
@@ -2014,9 +2147,9 @@ export function register(ctx) {
             } else if (forceProvider) {
               // --vault: skip local and mirror entirely, revalidate against the provider.
               const r = await resolveViaProvider(name, { getCred: (k) => rawGet(k, state), setMirror: (k, v, t) => setMirror(k, v, t, state), isFresh: () => false });
-              if (r.none) { process.stderr.write(`f: ${r.note}\n`); process.exit(1); }
-              if (r.error) { process.stderr.write(`f: provider '${r.provider}' failed: ${r.error}\n`); process.exit(1); }
-              if (r.miss) { process.stderr.write(`f: no provider has '${name}'\n`); process.exit(1); }
+              if (r.none) { writeErr(`f: ${r.note}\n`); process.exit(1); }
+              if (r.error) { writeErr(`f: provider '${r.provider}' failed: ${r.error}\n`); process.exit(1); }
+              if (r.miss) { writeErr(`f: no provider has '${name}'\n`); process.exit(1); }
               value = r.value;
               src = `${r.provider}:${name}${r.mirrored ? " (mirrored)" : ""}`;
             } else {
@@ -2028,15 +2161,15 @@ export function register(ctx) {
                 const r = await resolveViaProvider(name, { getCred: (k) => rawGet(k, state), setMirror: (k, v, t) => setMirror(k, v, t, state), isFresh: (n, t) => isMirrorFresh(n, t) });
                 if (r.none) {
                   // No providers at all: preserve the classic error exactly.
-                  process.stderr.write(`f: ${direct.error ?? `no such cred: ${name}`}\n`);
+                  writeErr(`f: ${direct.error ?? `no such cred: ${name}`}\n`);
                   process.exit(1);
                 }
-                if (r.error) { process.stderr.write(`f: provider '${r.provider}' failed: ${r.error}\n`); process.exit(1); }
-                if (r.miss) { process.stderr.write(`f: no such cred: ${name} (no provider has it either)\n`); process.exit(1); }
+                if (r.error) { writeErr(`f: provider '${r.provider}' failed: ${r.error}\n`); process.exit(1); }
+                if (r.miss) { writeErr(`f: no such cred: ${name} (no provider has it either)\n`); process.exit(1); }
                 value = r.value;
                 src = r.mirror ? `vault:${mirrorName(MIRROR_PREFIX + name)} (${r.mirror}${r.warning ? ", " + r.warning : ""})`
                   : `${r.provider}:${name}${r.mirrored ? " (mirrored)" : ""}`;
-                if (r.warning) process.stderr.write(`f: ${r.warning}\n`);
+                if (r.warning) writeErr(`f: ${r.warning}\n`);
                 // A DEGRADED read is not a success (fclidev/fcli-ucks#18).
                 // `degraded` is set by resolveViaProvider only when every
                 // reachable provider answered "not mine" and we are serving the
@@ -2058,8 +2191,32 @@ export function register(ctx) {
               }
             }
 
-            if (value != null) process.stdout.write(redact(value) + "\n");
-            if (showSource) process.stderr.write(`f: source: ${src}\n`);
+            if (value != null) {
+              if (showSecrets) writeOut(String(value) + "\n");
+              else {
+                // A redacted read is a VERDICT, not a value, so it never touches
+                // stdout. It used to: `f creds get gh-token` printed the 37-char
+                // placeholder `[redacted — pass --secrets to reveal]` and exited 0,
+                // which is indistinguishable (same channel, same code, same
+                // plausible-string shape) from a real token. A worker that piped
+                // that into a config stored the prose as a live credential; a
+                // worker that read it as "not a token" reported a live PAT as
+                // REVOKED and escalated a dead end. Both readings came from the
+                // same exit-0 placeholder.
+                writeErr(
+                  `f: REDACTED (no --secrets): '${name}' EXISTS and resolves; the value is not printed.\n` +
+                  `f: exit ${REDACTED_EXIT} means redacted — NOT missing, NOT revoked, NOT an error.\n` +
+                  `  print it:  f creds get ${name} --secrets\n` +
+                  `  test it:   f creds has ${name}\n`,
+                );
+                // 5, not 1 and not 3: 1 is "no such cred", 3 is "locked", 4 is
+                // "degraded mirror". A caller must be able to tell "absent" from
+                // "present, but you did not ask to see it" — that exact confusion
+                // is the bug. process.exitCode (not exit) so --source still prints.
+                process.exitCode = REDACTED_EXIT;
+              }
+            }
+            if (showSource) writeErr(`f: source: ${src}\n`);
             break;
           }
           case "lookup": {
@@ -2083,16 +2240,16 @@ export function register(ctx) {
               forceProvider: forceProvider,
             });
             if (hit.locked) {
-              process.stderr.write("f: creds locked\n");
+              writeErr("f: creds locked\n");
               process.exit(3);
             }
             if (hit.value == null) {
-              if (hit.error) process.stderr.write(`f: ${hit.error}\n`);
-              else process.stderr.write(`f: no such cred: ${names.join(", ")}\n`);
+              if (hit.error) writeErr(`f: ${hit.error}\n`);
+              else writeErr(`f: no such cred: ${names.join(", ")}\n`);
               process.exit(1);
             }
-            if (hit.warning) process.stderr.write(`f: ${hit.warning}\n`);
-            if (lookupRaw) process.stdout.write(hit.value);
+            if (hit.warning) writeErr(`f: ${hit.warning}\n`);
+            if (lookupRaw) writeOut(hit.value);
             else if (lookupFd != null) {
               // Byte-exact delivery on a caller-provided fd, with NOTHING on
               // stdout. Two reasons this exists instead of --raw:
@@ -2113,7 +2270,7 @@ export function register(ctx) {
               const fd = m ? Number(m[1] ?? m[3]) : NaN;
               const append = (m?.[4] ?? "") === "a";
               if (!Number.isInteger(fd) || fd < 3) {
-                process.stderr.write("f: --fd wants an inherited descriptor >= 3 (e.g. 3, 3w, 3a, pipe:3)\n");
+                writeErr("f: --fd wants an inherited descriptor >= 3 (e.g. 3, 3w, 3a, pipe:3)\n");
                 process.exit(2);
               }
               try {
@@ -2121,20 +2278,20 @@ export function register(ctx) {
                 fsMod.writeFileSync(fd, String(hit.value), append ? { flag: "a" } : { mode: 0o600 });
                 fsMod.writeSync(fd, "\n"); // marker, so the caller can tell 'empty' from 'absent'
               } catch (e) {
-                process.stderr.write(`f: cannot write to fd ${fd}: ${e?.message ?? e}\n`);
+                writeErr(`f: cannot write to fd ${fd}: ${e?.message ?? e}\n`);
                 process.exit(2);
               }
             }
             else if (lookupEnv) {
               if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(lookupEnv)) {
-                process.stderr.write(`f: --env needs a shell identifier, got '${lookupEnv}'\n`);
+                writeErr(`f: --env needs a shell identifier, got '${lookupEnv}'\n`);
                 process.exit(2);
               }
-              process.stdout.write(`export ${lookupEnv}='${String(hit.value).replace(/'/g, `'\\''`)}'\n`);
+              writeOut(`export ${lookupEnv}='${String(hit.value).replace(/'/g, `'\\''`)}'\n`);
             } else if (lookupShow) {
-              process.stdout.write(`${hit.name}\t${hit.source}${hit.stale ? " (stale)" : ""}\n${hit.value}\n`);
+              writeOut(`${hit.name}\t${hit.source}${hit.stale ? " (stale)" : ""}\n${hit.value}\n`);
             } else {
-              process.stdout.write(`${hit.name}\t${hit.source}${hit.stale ? " (stale)" : ""}\n`);
+              writeOut(`${hit.name}\t${hit.source}${hit.stale ? " (stale)" : ""}\n`);
             }
             break;
           }
@@ -2160,11 +2317,11 @@ export function register(ctx) {
               const exists = (await daemonCall({ op: "has", name: key }, state.socket).catch(() => ({ exists: false })))?.exists;
               if (exists) {
                 await dropMirror(key, state);
-                process.stdout.write(`forgot\t${n}\n`);
+                writeOut(`forgot\t${n}\n`);
               } else {
                 // Still clear provenance: a mirror that expired left its record.
                 clearMirrorSource(key);
-                process.stdout.write(`no mirror\t${n}\n`);
+                writeOut(`no mirror\t${n}\n`);
               }
               clearMisses(n);
             }
@@ -2174,22 +2331,22 @@ export function register(ctx) {
             const name = rest[0];
             if (!name) return usage("request requires <name>");
             const timeoutMs = timeoutSec * 1000;
-            process.stderr.write(`f: waiting for cred '${name}' up to ${fmt(timeoutMs)}… (set it in another terminal: f creds set ${name} <value>)\n`);
+            writeErr(`f: waiting for cred '${name}' up to ${fmt(timeoutMs)}… (set it in another terminal: f creds set ${name} <value>)\n`);
             const value = await wait(name, { timeout: timeoutMs, by: "f creds request" });
-            if (showSecrets) process.stdout.write(value + "\n");
-            else process.stderr.write(`f: cred '${name}' available (pass --secrets to print)\n`);
+            if (showSecrets) writeOut(value + "\n");
+            else writeErr(`f: cred '${name}' available (pass --secrets to print)\n`);
             break;
           }
           case "waiters": {
             const ws = readWaiters();
             const entries = Object.entries(ws);
             if (entries.length === 0) {
-              process.stdout.write("(no open waiting requests)\n");
+              writeOut("(no open waiting requests)\n");
               break;
             }
             for (const [name, m] of entries) {
               const waited = Date.now() - (m.startedAt ?? Date.now());
-              process.stdout.write(`${name}\t[${fmt(waited)}]\tby: ${m.by ?? "unknown"}\n`);
+              writeOut(`${name}\t[${fmt(waited)}]\tby: ${m.by ?? "unknown"}\n`);
             }
             break;
           }
@@ -2201,23 +2358,23 @@ export function register(ctx) {
             const ws = readWaiters();
             const names = only ? [only] : Object.keys(ws);
             if (names.length === 0) {
-              process.stdout.write(only ? `f: '${only}' is not waiting (or no waiters)\n` : "(nothing waiting to fill)\n");
+              writeOut(only ? `f: '${only}' is not waiting (or no waiters)\n` : "(nothing waiting to fill)\n");
               break;
             }
             const ask = makeFillPrompt(); // one prompt fn for the whole session
             for (const name of names) {
               const meta = ws[name];
-              process.stderr.write(`\nf: fill '${name}'${meta ? ` (waiting ${fmt(Date.now() - (meta.startedAt ?? Date.now()))}, by ${meta.by ?? "unknown"})` : ""}\n`);
+              writeErr(`\nf: fill '${name}'${meta ? ` (waiting ${fmt(Date.now() - (meta.startedAt ?? Date.now()))}, by ${meta.by ?? "unknown"})` : ""}\n`);
               const value = await ask(`f: ${name}: `);
               if (value == null || value === "") {
-                process.stderr.write(`f: (skipped '${name}')\n`);
+                writeErr(`f: (skipped '${name}')\n`);
                 continue;
               }
               // Setting requires the daemon unlocked; `set` already errors if locked.
               const state = await requireUnlocked();
               await daemonCall({ op: "set", name, value }, state.socket);
               clearWaiter(name);
-              process.stderr.write(`f: set '${name}'\n`);
+              writeErr(`f: set '${name}'\n`);
             }
             break;
           }
@@ -2238,18 +2395,18 @@ export function register(ctx) {
             const { found, skipped } = await collectProviders({ verbose: !dump });
             await checkProviderProbes(found);
             if (dump) {
-              process.stdout.write(JSON.stringify(found) + "\n");
+              writeOut(JSON.stringify(found) + "\n");
               break;
             }
             if (!found.length) {
-              process.stdout.write("(no credential providers — a uck exports 'credentialProvider')\n");
+              writeOut("(no credential providers — a uck exports 'credentialProvider')\n");
             } else {
               for (const p of found) {
                 const ttl = p.mirrorTtlSec === undefined ? "-" : `${p.mirrorTtlSec}s`;
                 const warn = p.probe && p.probe !== "ok" ? `\n  ⚠ ${p.probe}` : "";
-                process.stdout.write(`${p.name}\tuck:${p.uck}\tmirrorTtl:${ttl}${warn}\n`);
+                writeOut(`${p.name}\tuck:${p.uck}\tmirrorTtl:${ttl}${warn}\n`);
               }
-              process.stdout.write(`ok\t${found.length} provider(s)\n`);
+              writeOut(`ok\t${found.length} provider(s)\n`);
             }
             // Readiness is the thing that actually bites, so it is shown per provider
             // rather than folded into the row. Spawning `status` is deliberate here:
@@ -2261,12 +2418,12 @@ export function register(ctx) {
                   encoding: "utf8", timeout: 20000, stdio: ["ignore", "pipe", "pipe"],
                   env: { ...process.env, F_CREDS_NO_PROVIDER: "1" },
                 }));
-                process.stdout.write(`  ${p.name}: ${st.ready ? "ready" : "not ready"}${st.note ? ` — ${st.note}` : ""}${st.hint ? `\n    ${st.hint}` : ""}\n`);
+                writeOut(`  ${p.name}: ${st.ready ? "ready" : "not ready"}${st.note ? ` — ${st.note}` : ""}${st.hint ? `\n    ${st.hint}` : ""}\n`);
               } catch (e) {
-                process.stdout.write(`  ${p.name}: status probe failed (${e?.message ?? e})\n`);
+                writeOut(`  ${p.name}: status probe failed (${e?.message ?? e})\n`);
               }
             }
-            if (skipped.length) process.stdout.write(`skipped\t${skipped.length} (see stderr with -v)\n`);
+            if (skipped.length) writeOut(`skipped\t${skipped.length} (see stderr with -v)\n`);
             break;
           }
           case "ls": {
@@ -2326,7 +2483,7 @@ export function register(ctx) {
               // `ls --json` printed the same line-oriented text as plain `ls` —
               // and a caller piping to a parser got a bare name per line, with no
               // way to tell a mirror from a local cred.
-              process.stdout.write(JSON.stringify(rows.map((r2) => {
+              writeOut(JSON.stringify(rows.map((r2) => {
                 const o = { name: r2.name, source: r2.source };
                 if (r2.provider) o.provider = r2.provider;
                 if (r2.expiresAt) o.expiresAt = r2.expiresAt;
@@ -2335,18 +2492,18 @@ export function register(ctx) {
               break;
             }
             for (const row of rows) {
-              if (row.source === "local") { process.stdout.write(row.name + "\n"); continue; }
+              if (row.source === "local") { writeOut(row.name + "\n"); continue; }
               const bits = [];
-              if (row.source === "provider") { process.stdout.write(`${row.name}\t(provider)\n`); continue; }
+              if (row.source === "provider") { writeOut(`${row.name}\t(provider)\n`); continue; }
               if (row.provider) bits.push(row.provider);
               bits.push(row.expiresAt ? `expires ${row.expiresAt}` : "no expiry");
-              process.stdout.write(`${row.name}\t(mirror; ${bits.join("; ")})\n`);
+              writeOut(`${row.name}\t(mirror; ${bits.join("; ")})\n`);
             }
             // The count line is the ALTERNATIVE to listing mirrors, never an
             // addition to it. It used to print here after the rows were already
             // emitted — and because it sat in an `else if` whose branch also
             // `break`s, `--all` printed a count and then nothing at all.
-            if (hidden) process.stdout.write(`(${hidden} provider mirror(s) hidden — --all)\n`);
+            if (hidden) writeOut(`(${hidden} provider mirror(s) hidden — --all)\n`);
             break;
           }
           case "files": {
@@ -2370,7 +2527,7 @@ export function register(ctx) {
               const st = await requireUnlocked();
               const idx = await loadIndex(st);
               if (key in idx) { delete idx[key]; await saveIndex(idx, st); }
-              process.stdout.write(`removed\t${key}\n`);
+              writeOut(`removed\t${key}\n`);
             } else {
               return usage(`unknown files subcommand: ${sub}`);
             }
@@ -2399,7 +2556,7 @@ export function register(ctx) {
               if (!localR?.exists && !mirrorR?.exists) {
                 // Say what IS true rather than the bare 'no such cred' that made a
                 // failed delete indistinguishable from 'never existed'.
-                process.stderr.write(`f: no such cred: ${nm}\n  nothing in the box and no mirror under ${mirrorKey}\n  (a provider may still answer for it — check: f creds has ${nm})\n`);
+                writeErr(`f: no such cred: ${nm}\n  nothing in the box and no mirror under ${mirrorKey}\n  (a provider may still answer for it — check: f creds has ${nm})\n`);
                 process.exitCode = 1;
                 break;
               }
@@ -2412,13 +2569,13 @@ export function register(ctx) {
                 await dropMirror(mirrorKey, st);
                 removedMirror = true;
               }
-              if (removedLocal) process.stdout.write(`removed\t${nm}\n`);
+              if (removedLocal) writeOut(`removed\t${nm}\n`);
               if (removedMirror) {
                 const prov = mirrorSource(mirrorKey);
-                process.stdout.write(`removed\t${mirrorKey}${prov ? `\t(mirror of ${prov})` : ""}\n`);
+                writeOut(`removed\t${mirrorKey}${prov ? `\t(mirror of ${prov})` : ""}\n`);
                 // The thing an operator needs to hear: the provider still serves this.
-                process.stdout.write(`note\tthis only dropped the local cache — ${prov ?? "the provider"} still answers for '${nm}'; the next get re-mirrors it\n`);
-                process.stdout.write(`note\tto stop it resolving, remove or rename it at the source${prov === "vaultwarden" ? ` (f vaultwarden has no delete yet: do it in the web vault)` : ""}\n`);
+                writeOut(`note\tthis only dropped the local cache — ${prov ?? "the provider"} still answers for '${nm}'; the next get re-mirrors it\n`);
+                writeOut(`note\tto stop it resolving, remove or rename it at the source${prov === "vaultwarden" ? ` (f vaultwarden has no delete yet: do it in the web vault)` : ""}\n`);
               }
             }
             break;
@@ -2439,12 +2596,12 @@ export function register(ctx) {
                 : (r?.exists || mirrorR?.exists) ? (mirrorSource(mirrorKey) ?? "mirror")
                 : null;
               if (r?.exists) {
-                process.stdout.write(`exists\t${nm}\tlocal${Number.isFinite(r.expiresAt) ? `\texpires ${new Date(r.expiresAt).toISOString()}` : ""}\n`);
+                writeOut(`exists\t${nm}\tlocal${Number.isFinite(r.expiresAt) ? `\texpires ${new Date(r.expiresAt).toISOString()}` : ""}\n`);
               } else if (mirrorR?.exists) {
                 const prov = mirrorSource(mirrorKey);
-                process.stdout.write(`exists\t${nm}\tmirror${prov ? `:${prov}` : ""}${Number.isFinite(mirrorR.expiresAt) ? `\texpires ${new Date(mirrorR.expiresAt).toISOString()}` : ""}\n`);
+                writeOut(`exists\t${nm}\tmirror${prov ? `:${prov}` : ""}${Number.isFinite(mirrorR.expiresAt) ? `\texpires ${new Date(mirrorR.expiresAt).toISOString()}` : ""}\n`);
               } else {
-                process.stdout.write(`absent\t${nm}\n`);
+                writeOut(`absent\t${nm}\n`);
                 process.exitCode = 1;
               }
               // Naming what a bare `rm` would actually touch, so the mirror/cred
@@ -2456,7 +2613,7 @@ export function register(ctx) {
                 const hint = src === "local"
                   ? `f: rm ${nm} removes the local value (no provider mirror involved)`
                   : `f: rm ${nm} removes only the mirror cache${src.startsWith("mirror:") ? ` (from ${src.slice(8)})` : ""} — the provider still answers for it`;
-                process.stderr.write(hint + "\n");
+                writeErr(hint + "\n");
               }
             }
             break;
@@ -2467,12 +2624,12 @@ export function register(ctx) {
             {
               await requireUnlocked();
               const r = await daemonCall({ op: "meta", name: nm }, SOCKET);
-              if (!r?.ok) { process.stderr.write(`f: no such cred: ${nm}\n`); process.exitCode = 1; break; }
+              if (!r?.ok) { writeErr(`f: no such cred: ${nm}\n`); process.exitCode = 1; break; }
               const prov = isMirrorKey(nm) ? mirrorSource(nm) : mirrorSource(MIRROR_PREFIX + nm);
               const kind = isMirrorKey(nm) ? `mirror${prov ? `:${prov}` : ""}` : (prov && prov !== "local" ? `local (mirror of ${prov} also exists)` : "local");
-              process.stdout.write(`name\t${nm}\nkind\t${kind}\n`);
-              if (Number.isFinite(r.expiresAt)) process.stdout.write(`expiresAt\t${new Date(r.expiresAt).toISOString()}\n`);
-              else process.stdout.write("expiresAt\t(never)\n");
+              writeOut(`name\t${nm}\nkind\t${kind}\n`);
+              if (Number.isFinite(r.expiresAt)) writeOut(`expiresAt\t${new Date(r.expiresAt).toISOString()}\n`);
+              else writeOut("expiresAt\t(never)\n");
             }
             break;
           }
@@ -2480,7 +2637,7 @@ export function register(ctx) {
             usage();
         }
       })().catch((e) => {
-        process.stderr.write(`f: ${e.message}\n`);
+        writeErr(`f: ${e.message}\n`);
         process.exit(1);
       });
     },
@@ -2519,7 +2676,7 @@ async function probeSocket(socketPath) {
 
 function usage(msg) {
   const line = msg ? `f: ${msg}\n` : "";
-  process.stderr.write(
+  writeErr(
     line +
       "usage: f creds <cmd>\n" +
       "  unlock [passkey] [--ttl sec]   start daemon; --ttl accepts s/m/h/d/w\n" +
@@ -2541,7 +2698,10 @@ function usage(msg) {
       "                                    no value (or `-`) reads stdin, and a TTY\n" +
       "                                    prompts without echo, so the secret\n" +
       "                                    never appears in `ps`\n" +
-      "  get <name> [--secrets]          print a cred (redacted without --secrets);\n" +
+      "  get <name> [--secrets]          print a cred; WITHOUT --secrets nothing is\n" +
+      "                                    printed at all and the command exits 5\n" +
+      "                                    (REDACTED - the cred EXISTS; this is not\n" +
+      "                                    a failure, not 'missing', not 'revoked');\n" +
       "                                    on a local miss, consult credential\n" +
       "                                    providers and mirror the hit\n" +
       "    --local                          box only: never consult providers, and\n" +
@@ -2550,12 +2710,16 @@ function usage(msg) {
       "                                     provider now (refuses to serve a stale mirror)\n" +
       "    --source                         print provenance to stderr\n" +
       "    --no-cache                       ignore/clear the negative cache first\n" +
-      "                                    get exit codes: 0 served from the box or\n" +
-      "                                     a provider; 4 DEGRADED - served from\n" +
-      "                                     the last mirror because no provider\n" +
-      "                                     has the name (the value IS printed, but\n" +
-      "                                     nothing backs it any more); 1 no such\n" +
-      "                                     cred; 3 locked\n" +
+      "                                    get exit codes: 0 served AND printed (needs\n" +
+      "                                     --secrets); 5 REDACTED - the cred resolved\n" +
+      "                                     but --secrets was not passed, so stdout is\n" +
+      "                                     EMPTY (never a value-shaped placeholder);\n" +
+      "                                     4 DEGRADED - served from the last mirror\n" +
+      "                                     because no provider has the name (the value\n" +
+      "                                     IS printed, but nothing backs it any more);\n" +
+      "                                     1 no such cred; 3 locked\n" +
+      "                                    NB --raw is a `lookup` flag and is refused\n" +
+      "                                     here: it cannot reveal a secret\n" +
       "  forget [name...]                drop provider mirror(s) + negative cache\n" +
       "                                    (no args = all mirrors). MIRRORS ARE\n" +
       "                                    SECRETS: when a provider no longer has\n" +

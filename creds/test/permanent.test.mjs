@@ -111,7 +111,10 @@ await t("the daemon really has no deadline (survives a wait a TTL would kill)", 
   assert.ok(pidAlive(lf.pid), "permanent daemon is not running");
   await new Promise((r) => setTimeout(r, 1200));
   assert.ok(pidAlive(lockInfo().pid), "permanent daemon exited on its own");
-  assert.equal(run(["get", "alpha"]).code, 0);
+  // A bare `get` now exits 5 (REDACTED), not 0: the cred is alive and the daemon
+  // is alive, but nothing is printed without --secrets. `--secrets` is what proves
+  // the daemon survived the wait, and it is the stronger assertion anyway.
+  assert.equal(run(["get", "alpha", "--secrets"]).code, 0);
 });
 
 await t("marker + key file restart the daemon on a plain read (reboot simulation)", async () => {
@@ -273,7 +276,12 @@ await t("--permanent does NOT fabricate a key for an existing passphrase store",
   // The box is intact and still opens with the real passkey.
   run(["lock"]);
   run(["unlock", PASS, "--ttl", "600"]);
-  assert.match(run(["get", "alpha"]).out, /redacted/);
+  // /redacted/ on stdout was the old shape; stdout is now empty and the word
+  // REDACTED is on stderr with exit 5.
+  const redacted = run(["get", "alpha"], { allowFail: true });
+  assert.equal(redacted.code, 5, "redaction must exit 5");
+  assert.equal(redacted.out, "", "stdout must be empty when redacted");
+  assert.match(redacted.err, /REDACTED/);
   run(["lock"]);
   fs.writeFileSync(KEY, PASS + "\n", { mode: 0o600 });
 });

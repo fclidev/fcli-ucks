@@ -23,7 +23,9 @@ f creds lock [--purge]                  stop daemon, zeroize key; also removes t
 f creds status                          locked / unlocked + time left
 f creds set <name> [<value>|-]          store a cred; no value reads stdin
                                         (pipe it, or type it at a TTY — no echo)
-f creds get <name> [--secrets]          print a cred (redacted without --secrets)
+f creds get <name> [--secrets]          print a cred. WITHOUT --secrets it prints
+                                        NOTHING and exits 5 (REDACTED: the cred
+                                        exists — not missing, not revoked)
 f creds request <name> [--timeout sec]  block until the cred is set elsewhere
 f creds waiters                         list open waiting requests (other terminals)
 f creds fill [name]                     prompt + set value(s) for open waiters

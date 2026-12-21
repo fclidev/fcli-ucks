@@ -23,7 +23,7 @@ services, no external binaries.
 | command | what it does |
 |---|---|
 | `set <name> [<value>\|-]` | store a cred (also clears that name's mirror). No value: reads a pipe, or prompts without echo on a terminal — the secret never lands in `ps` |
-| `get <name> [--secrets]` | print a cred — **redacted without `--secrets`** |
+| `get <name> [--secrets]` | print a cred. **Without `--secrets` stdout is EMPTY and the command exits 5** (`REDACTED`: the cred exists — not missing, not revoked) |
 | `ls` / `has <name>` / `rm <name>` | list / test existence / delete |
 | `meta <name>` | existence + size + bytes without decrypting the value |
 | `unlock [--ttl <dur>]` / `lock [--purge]` | open or zeroise the in-memory key |
@@ -38,7 +38,8 @@ services, no external binaries.
 
 | flag | meaning |
 |---|---|
-| `--secrets` | actually print the value (otherwise redacted — safe in logs) |
+| `--secrets` | actually print the value. Without it NOTHING is printed (exit 5) — safe in logs, and nothing to pipe onward |
+| `--raw` | `lookup` only, and **refused by `get`**: it never reveals a secret, `--secrets` does |
 | `--local` | **never** consult providers |
 | `--vault` | skip the mirror; revalidate with the provider now. Refuses to serve a stale mirror |
 | `--source` | provenance to stderr: `local:<name>`, `vaultwarden:<name> (mirrored)`, `vault:mirror:<name> (<warning>)` |
@@ -103,6 +104,12 @@ Rules that decide what an operator sees when something breaks:
   server on every invocation. `--no-cache` resets one name; `f creds forget` clears them.
 - **Mirrors are copies of secrets.** `f creds rm mirror:<name>` is a real secret
   deletion, and `f creds ls` shows them.
+- **A redacted `get` prints nothing and exits 5.** It used to print a fixed 37-char
+  placeholder (`[redacted — pass --secrets to reveal]`) at exit 0 — same channel, same code,
+  same plausible-string shape as a real token. That is a defect, not a convenience: piping
+  `f creds get X` into a config stored the prose as a live credential, and a caller that
+  noticed the string was not a token reported a **live PAT as revoked**. Exit codes for `get`
+  are now `0` printed, `5` redacted (exists), `4` degraded, `1` no such cred, `3` locked.
 - **A degraded mirror (no provider has the name any more) exits `f creds get` with 4 and
   carries `degraded: true`** — the mirror being served is the LAST COPY, so `forget`
   would delete the credential. Provider *unreachable* is the milder case: `stale`, no
