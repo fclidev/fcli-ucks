@@ -121,9 +121,31 @@ wrong:
   must not read `rc == 0` as "the store is usable" here — that is what exit 4 exists
   for. The provider-*unreachable* case stays `mirror: "stale"` without `degraded` and
   still exits 0: an outage is not a lost source of truth.
-- **Mirrors are the only copy in exactly that state, so `forget` is destructive there.**
-  `f creds forget <name>` drops the mirror; if no provider still has the name, that was
-  the credential. Re-provision with `f creds set <name>` first.
+- **A provider OUTAGE is exit 6, UNVERIFIED — not 0, and not 4.** The value is still
+  served, because it may be perfectly current; what is missing is confirmation, and exit
+  0 is exactly how the worker bootstrap certifies a store it could not actually reach.
+  It is not 4 either, because 4 claims a lost source of truth that an outage is not, and a
+  caller that retires a token on 4 would retire a healthy one. Silence is not a denial: a
+  timeout records "nothing is known", never "no provider has it", so an outage never
+  blocks a delete and never outlives itself. `PROVIDER_TIMEOUT_MS` (5000, override
+  `F_CREDS_PROVIDER_TIMEOUT_MS`) bounds the provider read — before it, a vault that hung
+  hung `f creds get` forever.
+- **Degraded is exit 4 on every verb that meets it** — `get` (serving the last copy),
+  `has` (about to let you delete one), `rm` (deleted one), `forget` (refused to).
+  `lookup` is the deliberate exception: a degraded hit is still the hit a multi-name
+  caller wanted, so it stays exit 0 and carries a third tab field, `degraded`.
+- **Mirrors are the only copy in exactly that state, so `forget` refuses it.** `f creds
+  forget <name>` drops the mirror; if no provider still has the name, that mirror WAS the
+  credential, so the command refuses and exits 4 rather than trusting wording an operator
+  may have skimmed. `f creds set <name> <value>` first, or confirm with `--force` (or by
+  typing the mirror key). A confirmed delete still exits 4 and names what was lost. `has`
+  and `rm` say the same thing instead of promising "the provider still answers for it" —
+  a claim inferred from the mirror existing, which is precisely when it is false.
+- **A provider's ANSWER is stored separately from its BACKOFF.** The negative cache
+  suppresses repeat traffic; `seen:<name>` records what a provider said ("dropped" /
+  "holds" / "unknown"). The delete verbs read the answer, because a backoff is never
+  cleared by the provider coming back, and a transient outage would otherwise leave a
+  permanent "no provider has it" claim behind.
 
 Config lives in `f.config.json` under `providers` (`enabled`, `mirrorTtlSec`,
 `missTtlSec`, per-provider overrides). See the `f-vaultwarden` skill for the

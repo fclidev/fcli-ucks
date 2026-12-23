@@ -110,10 +110,35 @@ Rules that decide what an operator sees when something breaks:
   `f creds get X` into a config stored the prose as a live credential, and a caller that
   noticed the string was not a token reported a **live PAT as revoked**. Exit codes for `get`
   are now `0` printed, `5` redacted (exists), `4` degraded, `1` no such cred, `3` locked.
+- **Three exit codes grade how much a read can be trusted, not just whether it worked.**
+  `0` a provider (or the box) confirmed the value; `4` DEGRADED — a provider was reached
+  and says it no longer has the name, so the mirror is the LAST COPY and deleting it is
+  unrecoverable; `6` UNVERIFIED — the mirror could not be revalidated at all (provider
+  down, or silent past `PROVIDER_TIMEOUT_MS`, 5000 ms, override
+  `F_CREDS_PROVIDER_TIMEOUT_MS`). The value is printed in both 4 and 6: this grades the
+  evidence, it does not withhold the credential. `get`, `has` and `rm` agree on the
+  number; `lookup` reports it in its output instead of its exit code. A provider timeout
+  is NEVER recorded as "no provider has it" — silence is not a denial — so an outage can
+  never block a delete or outlive the outage.
 - **A degraded mirror (no provider has the name any more) exits `f creds get` with 4 and
-  carries `degraded: true`** — the mirror being served is the LAST COPY, so `forget`
-  would delete the credential. Provider *unreachable* is the milder case: `stale`, no
-  `degraded`, exit 0 unchanged.
+  carries `degraded: true`** — the mirror being served is the LAST COPY, so deleting it
+  destroys the credential. Provider *unreachable* is the milder case: `stale`, no
+  `degraded`, exit 0 unchanged. Degraded is exit **4** everywhere it appears — `get`,
+  `has`, `rm`, `forget` — so one number means one state per verb.
+- **`--vault` never passes a mirror off as the provider's answer.** It means "the
+  provider, now", so when no provider has the name it exits 4 with **stdout empty**
+  rather than printing the last mirror at 0. `f creds get <name> --secrets` is the way
+  to ask for the mirror on purpose.
+- **`f creds lookup` marks a degraded hit in its output, not its exit code.** A degraded
+  hit is still the answer a multi-name caller wanted (`f gh` tries `host:port`, then the
+  bare host), so a non-zero exit would make callers throw away a usable token. The third
+  tab field says it: `name<TAB>source<TAB>degraded`. Healthy reads keep two fields.
+- **`f creds forget <name>` REFUSES a name no provider will serve any more** and exits 4,
+  because that mirror IS the credential. Re-provision with `f creds set <name>` first, or
+  pass `--force` (or type the mirror key, `forget mirror:<name>`) to destroy it on purpose
+  — a confirmed delete still exits 4 and says what went with it. The blanket `forget` with
+  no names skips those and drops the rest. `has` and `rm` warn in the same state instead of
+  promising that "the provider still answers for it", which is exactly false there.
 - **A stale mirror is served with a warning, never silently**, and a provider *miss*
   never updates or deletes vault-sourced content — only a live hit refreshes a mirror.
 - **Source affinity**: a mirror records which provider produced it, so a multi-provider

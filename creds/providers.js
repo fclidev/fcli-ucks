@@ -729,12 +729,120 @@ export function missBackoffLeft(name) {
  */
 export function recordMiss(name, probes, ttlSec = 300) {
   if (!probes || !probes.length) return false;
-  const anyUnknown = probes.some((p) => p.outcome === "error" || p.outcome === "backoff");
+  // `timeout` joins error/backoff: none of these is an answer, so none of them justifies
+  // a negative cache entry. A probe that never answered cannot support "no one has it".
+  const anyUnknown = probes.some((p) => p.outcome === "error" || p.outcome === "backoff" || p.outcome === "timeout");
   if (anyUnknown) return false;
   const c = readCache();
   c[MISS_PREFIX + name] = { expiresAt: Date.now() + ttlSec * 1000, reason: "provider miss" };
   writeCache(c);
   return true;
+}
+
+/**
+ * How long a provider may take to answer for ONE name before the ladder gives up on
+ * it. Documented value: 5000 ms, overridable with F_CREDS_PROVIDER_TIMEOUT_MS.
+ *
+ * Why the ladder needs a ceiling of its own: `resolve` is an arbitrary async function
+ * supplied by a plugin, and there was none. Measured on the unfixed tree, a provider
+ * that never settles did not produce a slow read — it produced NO read: `f creds get`
+ * hung indefinitely (killed at 15s by the probe that found it), and because nothing
+ * ever came back, the state was indistinguishable from a healthy long wait. "The vault
+ * is unreachable" and "the vault is silent" are the same operational emergency and used
+ * to have opposite symptoms: one reported an outage, the other hung the caller forever.
+ *
+ * 5s because a real credential read is one authenticated API round trip (the vaultwarden
+ * provider prelogins once and caches its session), so anything past that is not latency
+ * but a stuck process — and a CLI whose every credential read can hang indefinitely is
+ * unusable from scripts, which is where `f creds` mostly runs.
+ *
+ * A timeout is reported as `outcome: "timeout"`, which is an UNREACHABLE provider, not a
+ * "not mine" answer: it must never be cached as a miss, and it must never be read as a
+ * last copy. See the unverified state (exit 6).
+ */
+export const PROVIDER_TIMEOUT_MS = (() => {
+  const n = Number(process.env.F_CREDS_PROVIDER_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? n : 5000;
+})();
+
+/** Reject after ms with a marker the ladder recognises as "unreachable". */
+function withTimeout(promise, ms) {
+  let timer;
+  const budget = new Promise((_, reject) => {
+    // NOT unref()'d, and that is load-bearing. `unref()` lets node exit while the loop
+    // has nothing else pending — so a provider that never settles would leave the
+    // deadline unable to fire, the race unable to resolve, and `await uck.run(...)`
+    // hanging forever. Node catches that and kills the process with 13 plus an
+    // "unsettled top-level await" warning (measured): a CLI that answers a hung vault
+    // with node internals and an undocumented exit code. The timer must be able to
+    // outlive an idle loop precisely because an idle loop is what a hung provider looks
+    // like from here.
+    timer = setTimeout(() => reject({ __providerTimeout: true, ms }), ms);
+  });
+  // Whichever settles first wins. The loser's promise is left alone on purpose: a
+  // provider that answers after the deadline still gets its value mirrored by the NEXT
+  // read (which re-asks), rather than having a late result smuggled into this one.
+  return Promise.race([promise, budget]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Unverified mirror: served because it is all the box has, but it could NOT be
+ * revalidated this read. The mirror's entry is stamped to expire immediately, so the
+ * next read goes back to the provider instead of coasting on a value nothing confirmed.
+ *
+ * WHY IT TOUCHES THE MIRROR AT ALL. Freshness is a property of the ENTRY, not of this
+ * conversation: `isMirrorFresh` reads the daemon's stored expiry, so a mirror inside its
+ * window answers every later read locally with no provider traffic. Leaving that window
+ * intact after a failed revalidation would report the value once as unverified and then
+ * hand out the same unverified value at exit 0 for the rest of the TTL — which is
+ * precisely the certification this issue is about, moved from one read to the next.
+ *
+ * The VALUE is never touched. A failed revalidation must not degrade what the store
+ * holds, only how long it may be trusted without asking again, so this writes the same
+ * bytes back with an expiry of now. The delete verbs are unaffected: the verdict that
+ * gates them says "unknown", not "dropped", so the mirror stays an ordinary cache entry.
+ */
+async function markUnverified(key, value, setMirror) {
+  try { await setMirror(key, value, 0); } catch { /* best effort: the read already succeeded */ }
+}
+
+/** How long a provider's answer about a name stays good (issue #18). */
+const VERDICT_TTL_SEC = 300;
+const VERDICT_PREFIX = "seen:";
+
+/**
+ * Record what the providers SAID about a name.
+ *   "dropped"  — a provider was reached and no longer has a name it used to serve.
+ *                The local mirror is therefore the last copy.
+ *   "holds"    — a provider was reached and served the name (or said it has it).
+ *   "unknown"  — nothing was reached, so nothing is known.
+ *
+ * Separate from the negative cache on purpose. That one is a BACKOFF whose job is to
+ * suppress repeat traffic, and it is keyed to nothing but time; this one is an answer,
+ * and a delete needs the freshest answer rather than the cheapest one.
+ */
+export function recordVerdict(name, verdict, ttlSec = VERDICT_TTL_SEC) {
+  const c = readCache();
+  c[VERDICT_PREFIX + name] = { verdict, at: Date.now(), expiresAt: Date.now() + ttlSec * 1000 };
+  writeCache(c);
+  return true;
+}
+
+/** The last recorded answer about `name`, or null if there is none / it expired. */
+export function lastVerdict(name) {
+  const e = readCache()[VERDICT_PREFIX + name];
+  if (!e || typeof e.expiresAt !== "number" || e.expiresAt <= Date.now()) return null;
+  return e.verdict ?? null;
+}
+
+/**
+ * Was a provider reached about `name` and did it say it no longer has the name?
+ * `true` means the local mirror is the LAST COPY. `false` means no such verdict is on
+ * record — which includes "a provider said it has it" and "nobody was reached", so a
+ * caller must never read false as "safe to delete"; it asks, or it says nothing.
+ */
+export function providerAnsweredNo(name) {
+  return lastVerdict(name) === "dropped";
 }
 
 /** Drop any negative-cache entries (after an unlock, a retry, or manually). */
@@ -794,10 +902,27 @@ export async function askProviders(name, providers) {
     }
     let value;
     try {
-      value = await p.resolve(name);
+      // Bounded (see PROVIDER_TIMEOUT_MS). A provider that hangs is an unreachable
+      // provider, and must surface as one instead of hanging this read forever.
+      value = await withTimeout(p.resolve(name), PROVIDER_TIMEOUT_MS);
     } catch (e) {
-      probes.push({ provider: p.name, outcome: "error", note: e?.message ?? String(e) });
-      return { error: e?.message ?? String(e), provider: p.name, probes };
+      const timedOut = e?.__providerTimeout === true;
+      probes.push({
+        provider: p.name,
+        outcome: timedOut ? "timeout" : "error",
+        note: timedOut ? `no answer after ${e.ms}ms` : (e?.message ?? String(e)),
+      });
+      // `timeout` is reported through the SAME channel as an error, deliberately: both
+      // mean "this provider could not answer", which downstream is the unverified state
+      // (exit 6). It is NOT a miss — a provider that stayed silent never said it lacks
+      // the name, and treating silence as a denial is how a vault hiccup would become a
+      // permanent "no provider has it" claim.
+      return {
+        error: timedOut ? `no answer within ${e.ms}ms` : (e?.message ?? String(e)),
+        provider: p.name,
+        timeout: timedOut || undefined,
+        probes,
+      };
     }
     if (value == null || value === "") {
       probes.push({ provider: p.name, outcome: "miss" });
@@ -890,33 +1015,79 @@ export async function resolveViaProvider(name, { getCred, setMirror, isFresh, is
         await setMirror(key, res.value, mirrorTtlMs(src, enabled.find((p) => p.name === src)));
         setMirrorSource(key, src, mirrorTtlMs(src, enabled.find((p) => p.name === src)));
         clearMisses(name);
+        recordVerdict(name, "holds");
         return { value: res.value, provider: src, mirrored: true, revalidated: true };
       }
       if (res.miss) {
-        const cached = recordMiss(name, res.probes);
+        // A provider was REACHED and said it no longer has this name. Record that as
+        // a verdict with its own reason, not as an ordinary miss.
+        //
+        // Not `recordMiss`: that entry is a BACKOFF, and `askProviders` honours a
+        // backoff by answering later reads without contacting the provider — which
+        // would return the same stale mirror without `degraded`, and `f creds get`
+        // would exit 0 again (issue #18 through the side door). It is also never
+        // cleared by a provider coming back, because a backoff probe is not an answer,
+        // so a transient outage would leave a permanent "no provider has it" claim
+        // that made every later delete look unrecoverable.
+        //
+        // This entry answers a different question — was a provider reached, and what
+        // did it say — and it is what lets `has`, `rm` and `forget` tell a last copy
+        // from an outage mirror after the ~5s degraded mirror has expired, which is
+        // when an operator actually reads the warning and reaches for a delete.
+        recordVerdict(name, "dropped");
         // Do NOT suggest `f creds forget <name>` here: this is the one state where
-        // the mirror IS the credential. The provider no longer has the name, so
-        // case "forget" -> dropMirror() would delete the last copy and nothing can
-        // re-serve it. The advice must point at re-provisioning instead.
-        // `degraded: true` is the machine-testable flag for this state
-        // (fclidev/fcli-ucks#18) — `mirror: "stale"` alone is not enough, because
-        // an unreachable provider also yields a stale mirror (below) and callers
-        // that treat degraded as fatal must not kill the outage path.
-        return { value: mirrored, mirror: "stale", degraded: true, provider: src, warning: `provider '${src}' no longer has '${name}'; serving the last mirror${cached ? "" : " (another provider was unreachable, so this name is not negative-cached)"}. This mirror is the ONLY remaining copy: 'f creds forget ${name}' would delete it for good. Re-provision the authoritative value with 'f creds set ${name}'` };
+        // the mirror IS the credential (issue #18) — `forget` would delete the last copy
+        // and nothing can re-serve it, so the advice points at re-provisioning instead.
+        //
+        // `degraded` is asked of the VERDICT, not of this branch. The verdict was just
+        // written from a provider that was reached and answered "not mine", so it is
+        // true here — but asking rather than assuming keeps one definition for one
+        // state: `degraded` means "the provider says nothing backs this any more", and it
+        // is computed the same way here as in `has`, `rm` and `forget`.
+        //
+        // The shipped code set this flag on `res.miss` ALONE. That is the bug: with a
+        // provenance-less mirror the ladder reaches this same shape when nothing was
+        // reached either, so an outage was reported as a last copy and a delete verb
+        // reading the flag would have refused a perfectly ordinary cache entry.
+        return { value: mirrored, mirror: "stale", degraded: providerAnsweredNo(name), provider: src, unverified: !providerAnsweredNo(name), warning: `provider '${src}' no longer has '${name}'; serving the last mirror. This mirror is the ONLY remaining copy: 'f creds forget ${name}' would delete it for good. Re-provision the authoritative value with 'f creds set ${name}'` };
       }
       // Unreachable: keep serving the last known-good mirror rather than
       // failing over to a different store for the same name.
-      return { value: mirrored, mirror: "stale", provider: src, warning: `provider '${src}' unavailable (${res.error}); serving the last mirror` };
+      //
+      // Record "nothing is known", NOT "dropped": nobody was reached, so nothing is
+      // known about the name. That single distinction is what keeps a vault outage from
+      // looking like a lost credential, and it is what keeps the mirror an ordinary,
+      // deletable cache entry in `forget`.
+      recordVerdict(name, "unknown");
+      await markUnverified(key, mirrored, setMirror);
+      // NOT `degraded`, and that distinction is the contract: `degraded` (exit 4) means
+      // a provider was REACHED and says nothing backs this value any more, which is
+      // unrecoverable. Here nobody answered, so the value may be perfectly current and
+      // the next read will know better. `unverified` (exit 6) says exactly what is known
+      // — served from a mirror, not revalidated — without claiming either outcome.
+      return { value: mirrored, mirror: "stale", provider: src, unverified: true, warning: `provider '${src}' is unreachable (${res.error}); serving the last mirror UNVERIFIED — it was not revalidated, so nothing currently confirms this value is still the authoritative one` };
     }
   }
 
   const res = await askProviders(name, enabled);
   if (res.error) return res;
+  if (res.error) {
+    // No provenance to revalidate against, and a provider could not answer. If a mirror
+    // is on disk it came from somewhere, and "somewhere" is currently unreachable.
+    if (mirrored != null && mirrored !== "") {
+      recordVerdict(name, "unknown");
+      await markUnverified(key, mirrored, setMirror);
+      return { value: mirrored, mirror: "stale", unverified: true, warning: `no provider could be reached (${res.error}); serving the local mirror UNVERIFIED — nothing confirms this value is still authoritative` };
+    }
+    return res;
+  }
   if (res.miss) {
     recordMiss(name, res.probes);
     if (mirrored != null && mirrored !== "") {
       // Same rule as above: no deletion advice on the state where the mirror is
-      // the only copy, and `degraded: true` for machine-readable degradedness.
+      // the only copy, `degraded: true` for machine-readable degradedness, and the
+      // same "no provider has it" verdict recorded for the delete verbs to act on.
+      recordVerdict(name, "dropped");
       return { value: mirrored, mirror: "stale", degraded: true, warning: `no provider has '${name}'; serving the last mirror. This mirror is the ONLY remaining copy: 'f creds forget ${name}' would delete it for good. Re-provision the authoritative value with 'f creds set ${name}'` };
     }
     return res;
@@ -928,6 +1099,7 @@ export async function resolveViaProvider(name, { getCred, setMirror, isFresh, is
   await setMirror(key, res.value, ttlMs);
   setMirrorSource(key, res.provider, ttlMs);
   clearMisses(name);
+  recordVerdict(name, "holds");
   return { value: res.value, provider: res.provider, mirrored: true, ttlSec };
 }
 
