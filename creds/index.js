@@ -5,7 +5,7 @@
 // Provider table (see ./providers.js): every uck that exports a
 // `credentialProvider` is consulted when a name is missing from the box, and the
 // answer is mirrored back in as `mirror:<name>` with a ttl. Local always wins.
-import { registerProvider, resolveViaProvider, mirrorTtlSec, setMirrorSource, collect as collectProviders, checkProbes as checkProviderProbes, listProviders, providerDiscoveryError, setProbeCredsRead, MIRROR_PREFIX, mirrorName, isMirrorKey, clearMisses, missBackoffLeft, mirrorSource, clearMirrorSource } from "./providers.js";
+import { registerProvider, resolveViaProvider, mirrorTtlSec, setMirrorSource, collect as collectProviders, checkProbes as checkProviderProbes, listProviders, providerDiscoveryError, setProbeCredsRead, MIRROR_PREFIX, mirrorName, isMirrorKey, clearMisses, missBackoffLeft, mirrorSource, clearMirrorSource, providerAnsweredNo, recordVerdict, lastVerdict } from "./providers.js";
 
 import net from "node:net";
 import fs from "node:fs";
@@ -358,6 +358,141 @@ export async function lookupFirst(names, opts = {}) {
     if (r.error && !firstError) firstError = { error: r.error, name };
   }
   return firstError ?? { missing: true };
+}
+
+/**
+ * The ONE test for "this name's provider no longer serves it, so the local mirror
+ * is the LAST COPY" (fclidev/fcli-ucks#18). Ask it before deleting, and ask it
+ * whenever a locally-held value is about to be reported as healthy.
+ *
+ * Why a shared helper rather than an inline condition at each call site: the same
+ * fact is needed by five surfaces (`get`, `lookup`, `has`, `rm`, `forget`), and
+ * each one used to infer it from the mirror's EXISTENCE — which holds both when
+ * the provider still answers for the value and when it has dropped the name, and
+ * only the second case is destructive to delete or dangerous to trust as current.
+ * A second copy of that conflation is how the bug survives a fix.
+ *
+ * `resolveViaProvider` is the single place that knows the difference: its
+ * `degraded` flag means "a mirror exists, the provider was reached, and it
+ * answered not-mine". So this delegates that judgement to the ladder instead of
+ * re-deriving freshness or provenance here.
+ *
+ * Read-only: `getCred` reads and `setMirror` is a no-op, so asking cannot write,
+ * re-stamp, or extend anything — a refusal must not observably change what a later
+ * `get` reports.
+ *
+ * @param name   plain name, or its `mirror:` key (normalised here)
+ * @param state  an unlocked daemon state (defaults to requireUnlocked())
+ * @param fresh  freshness predicate handed to the ladder (default `isMirrorFresh`,
+ *               so a mirror inside its TTL answers locally with no provider round
+ *               trip — the cheap answer for a healthy read).
+ * @returns {Promise<{degraded: boolean, provider: string|null, warning?: string}>}
+ */
+export async function lastCopyStatus(name, state, fresh = isMirrorFresh) {
+  const st = state ?? (await requireUnlocked());
+  const bare = isMirrorKey(name) ? mirrorName(name) : name;
+  // The verdict first. "A provider was reached and answered not-mine" is recorded
+  // with a reason that distinguishes it from "a provider was unreachable, so nothing
+  // is known" (providers.js providerAnsweredNo), which is precisely the line between
+  // a last copy and an outage mirror. It is also the answer that SURVIVES the short
+  // expiry a degraded read stamps on its mirror — the window in which an operator is
+  // most likely to be reading the warning and reaching for `forget`.
+  if (providerAnsweredNo(bare) && mirrorSource(MIRROR_PREFIX + bare)) {
+    return { degraded: true, provider: mirrorSource(MIRROR_PREFIX + bare) };
+  }
+  // Otherwise ask the ladder. It answers locally when the mirror is fresh, so a
+  // healthy read pays nothing; and it declines to judge a mirror with no recorded
+  // producer, which is the case where nobody can be said to have dropped the name.
+  const r = await resolveViaProvider(bare, {
+    getCred: (k) => rawGet(k, st),
+    setMirror: async () => {},
+    isFresh: (k, t) => fresh(k, t),
+  });
+  if (r.degraded === true) {
+    return {
+      degraded: true,
+      provider: r.provider ?? mirrorSource(MIRROR_PREFIX + bare) ?? null,
+      warning: r.warning,
+    };
+  }
+  return { degraded: false, provider: r.provider ?? null };
+}
+
+/**
+ * Forget the recorded "no provider has it" verdict for a name whose mirror was just
+ * destroyed on purpose. The verdict described a copy that no longer exists; leaving it
+ * would make the next read of a re-provisioned name argue about a mirror that is gone.
+ * Only overwrites a "dropped" verdict, so it can never invent an answer.
+ */
+function recordVerdictIfKnown(name) {
+  if (!providerAnsweredNo(name)) return false;
+  return recordVerdict(name, "unknown", 5);
+}
+
+/** Is mirror:<name> outside the window in which it may be served without asking? */
+async function mirrorIsStale(name, state) {
+  const st = state ?? (await requireUnlocked());
+  const key = MIRROR_PREFIX + (isMirrorKey(name) ? mirrorName(name) : name);
+  const exp = await mirrorExpiresAtOf(key);
+  return !(exp && exp > Date.now());
+}
+
+/**
+ * When does mirror:<name> expire (0 when there is no entry, or no answer)? One
+ * bounded `meta` call — no decryption, and a failure answers 0, which reads as
+ * "stale" and therefore asks the provider rather than trusting the mirror.
+ */
+async function mirrorExpiresAtOf(key) {
+  try {
+    const r = await daemonCall({ op: "meta", name: key });
+    return Number.isFinite(r?.expiresAt) ? r.expiresAt : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Does one NAMED provider still hold this name? Used after a delete, where the
+ * degraded ladder no longer applies: the mirror (and its provenance record) has
+ * been destroyed, so `resolveViaProvider` can only report a plain "no provider
+ * has it" miss and cannot distinguish the states any more.
+ *
+ * Returns null when the question cannot be answered (provider unknown, no `has`,
+ * or it threw), and callers treat null as "do not claim the destructive thing" —
+ * the safe direction for a note, because the one thing this must never do is
+ * print "the provider still answers for it" about a secret that is gone.
+ */
+async function providerHolds(name, providerName) {
+  if (!providerName) return null;
+  let p = null;
+  try { p = (await listProviders()).find((x) => x.name === providerName) ?? null; } catch { return null; }
+  if (!p || typeof p.has !== "function") return null;
+  try { return (await p.has(name)) === true; } catch { return null; }
+}
+
+/**
+ * Does a value the box holds under its OWN name also have a provider mirror?
+ * `true` means "ask the provider before calling this healthy".
+ *
+ * Why this gate exists: `get`, `has` and `rm` all short-circuit on a local hit,
+ * so a provider-backed name stored under its own name never reaches the ladder
+ * and never gets a degraded verdict. The cheap signal for "provider-backed" is
+ * the mirror entry, which `set` and every ladder hit write. A name that was only
+ * ever typed by hand has no mirror, so a purely local cred still costs one local
+ * read and zero provider traffic.
+ *
+ * Why this is NOT `isMirrorFresh`: a mirror is normally fresh, and a FRESH mirror
+ * is exactly what makes resolveViaProvider skip the provider and answer "not
+ * degraded". The degraded read stamps a ~5s TTL on the mirror, so in the seconds
+ * right after `f creds get` (which is when an operator runs `has` or `forget`)
+ * a freshness-gated check would answer "healthy" and let the destructive delete
+ * through. A mirror's mere existence is the right trigger: it means "this name is
+ * provider-backed, so ask", and asking is what the ladder does.
+ */
+async function mirrorExistsFor(name, state) {
+  const st = state ?? (await requireUnlocked());
+  const r = await daemonCall({ op: "has", name: MIRROR_PREFIX + name }, st.socket).catch(() => ({ exists: false }));
+  return r?.exists === true;
 }
 
 /** Remove a socket/lockfile pair whose daemon is gone. A killed daemon leaves
@@ -1755,7 +1890,7 @@ export function register(ctx) {
             getCred: (k) => rawGet(k, state),
             setMirror: (k, v, t) => setMirror(k, v, t, state),
             isFresh: (n, t) => (opts.forceProvider ? async () => false : (n2, t2) => isMirrorFresh(n2, t2)),
-          });
+                });
           if (res.value != null) return { value: res.value, source: res.mirror ? `vault (${res.mirror})` : `${res.provider}:${name}`, warning: res.warning };
           if (res.error) throw CredsError.provider(name, res.provider, res.error);
           throw CredsError.missing(name);
@@ -2106,7 +2241,24 @@ export function register(ctx) {
                 // so it stops being served as if it were current.
                 await dropMirror(MIRROR_PREFIX + name);
               }
+              // A `set` is the event that invalidates "no provider has this name", so
+              // the verdict goes too. The miss entry used to mean only "nobody knows
+              // this name"; since issue #18 it also records "the provider DROPPED it",
+              // and leaving that behind was observable even on the success path: the
+              // dual-write above refreshes the mirror, but the next `get` was answered
+              // from the cached miss, revalidated against a still-stale provider, and
+              // reported the brand-new value as a degraded last copy at exit 4 — a
+              // re-provisioning that did not re-provision.
+              clearMisses(name);
             }
+            // Clear the cached "no provider has this name" verdict as well as the
+            // mirror. `clearMisses` was correct when a miss meant only "nobody knows
+            // this name"; since issue #18 the same entry also records "the provider
+            // DROPPED this name", and a `set` is exactly the event that makes that
+            // stale. Left in place it is observable: `set` refreshes the mirror, the
+            // next `get` is answered from the cached miss, revalidates against a still
+            // -stale provider, and reports the brand-new local value as a degraded
+            // last copy at exit 4 — a re-provisioning that does not re-provision.
             clearMisses(name);
             writeOut(
               `set\t${name}${viaArgv ? "" : "\t(stdin)"}${wroteVault ? `\t+vault:${wroteVault}` : ""}\n`
@@ -2146,16 +2298,98 @@ export function register(ctx) {
               src = r.source;
             } else if (forceProvider) {
               // --vault: skip local and mirror entirely, revalidate against the provider.
+              //
+              // `isFresh: () => false` forces the revalidation but only skips
+              // SERVING the mirror: when the provider then answers "not mine",
+              // resolveViaProvider still falls back to the mirror and returns it as a
+              // stale/degraded HIT. Reading `r.value` unconditionally made `--vault`
+              // print that last mirror at exit 0 with NO warning — strictly worse
+              // than the default `get` (exit 4, warning on stderr), because --vault
+              // is the flag an operator reaches for precisely to find out whether
+              // the provider still has the thing.
+              //
+              // WHY `degraded` AND NOT `miss` IS THE TEST HERE. resolveViaProvider
+              // has two degraded returns (providers.js:905 and :920) and NEITHER one
+              // sets `miss` — they return `{ value, mirror: "stale", degraded: true }`.
+              // The old code gated on `r.miss`, so it never fired: `--vault` printed
+              // the last mirror at exit 0 with no warning, which is strictly worse
+              // than the default `get` (exit 4, warning on stderr). --vault is the
+              // flag an operator reaches for precisely to find out whether the
+              // provider still has the thing, so answering with a mirror and a success
+              // code is the one reply that must not be given.
               const r = await resolveViaProvider(name, { getCred: (k) => rawGet(k, state), setMirror: (k, v, t) => setMirror(k, v, t, state), isFresh: () => false });
               if (r.none) { writeErr(`f: ${r.note}\n`); process.exit(1); }
               if (r.error) { writeErr(`f: provider '${r.provider}' failed: ${r.error}\n`); process.exit(1); }
+              if (r.degraded === true) {
+                writeErr(`f: no provider has '${name}'\n`);
+                if (r.value != null && r.value !== "") {
+                  // The value is deliberately NOT printed: --vault asked for the
+                  // provider's word and there isn't one, so stdout stays empty and a
+                  // script cannot consume a mirror as a fresh provider hit.
+                  writeErr(
+                    `f: --vault REFUSED a local mirror: it is NOT the provider's answer.\n` +
+                    `  this mirror is the ONLY remaining copy: 'f creds forget ${name}' would delete\n` +
+                    `  it for good. Re-provision with: f creds set ${name} <value>\n` +
+                    `  to serve the mirror anyway: f creds get ${name} --secrets  (exits 4)\n`,
+                  );
+                  // 4 = degraded, the same code the default get uses for the same
+                  // state, so one exit code keeps meaning one thing per verb.
+                  process.exit(4);
+                }
+                process.exit(1);
+              }
               if (r.miss) { writeErr(`f: no provider has '${name}'\n`); process.exit(1); }
+              // Belt and braces (issue #18): the degraded flags above are what fire
+              // today, and the outage path returns `{error}`. But --vault's contract is
+              // "the provider's answer, now", so a future ladder return shape that
+              // carries a mirror without saying so must not quietly satisfy it. The
+              // test that pins this asserts on the FLAG, not the message, so a fix that
+              // only reworded the outage error would go red here.
+              if (r.mirror || r.degraded === true || r.warning) {
+                writeErr(`f: --vault REFUSED a local mirror: it is NOT the provider's answer.\n  to serve the mirror anyway: f creds get ${name} --secrets\n`);
+                process.exit(4);
+              }
               value = r.value;
               src = `${r.provider}:${name}${r.mirrored ? " (mirrored)" : ""}`;
             } else {
               const direct = await daemonCall({ op: "get", name }, state.socket);
               if (direct.ok && direct.value != null && direct.value !== "") {
                 value = direct.value;
+                src = `local:${name}`;
+                // A LOCAL hit must still be checked (fclidev/fcli-ucks#18). The
+                // ladder below is the only thing that computes `degraded`, and this
+                // short-circuit meant a name held under its own name — which is what
+                // `f creds set` produces, including the case where a provider write
+                // failed and the local copy is deliberately kept ahead of the vault —
+                // got exit 0 and no warning while its provider had dropped the name.
+                // A gate that tests `$?` still reads that as healthy.
+                //
+                // Gated on "a mirror exists for this name" so a purely local cred
+                // pays no provider round trip (see mirrorExistsFor).
+                if (await mirrorExistsFor(name, state)) {
+                  const s = providerAnsweredNo(name)
+                    ? { degraded: true }
+                    : await lastCopyStatus(name, state).catch(() => ({ degraded: false }));
+                  if (s.degraded) {
+                    if (s.warning) writeErr(`f: ${s.warning}\n`);
+                    src = `local:${name} (degraded: ${s.provider ? `provider '${s.provider}' no longer has it` : "no provider has it"})`;
+                    // Print the value and the verdict on this path and `break`,
+                    // because the shared tail would print `source` a second time.
+                    if (showSource) writeErr(`f: source: ${src}\n`);
+                    if (showSecrets) {
+                      writeOut(String(value) + "\n");
+                      process.exitCode = 4;
+                    } else {
+                      writeErr(
+                        `f: REDACTED (no --secrets): '${name}' EXISTS and resolves; the value is not printed.\n` +
+                        `f: exit ${REDACTED_EXIT} means redacted — NOT missing, NOT revoked, NOT an error.\n` +
+                        `   this read is ALSO degraded (exit 4 would have said so): see above.\n`,
+                      );
+                      process.exitCode = REDACTED_EXIT;
+                    }
+                    break;
+                  }
+                }
               } else {
                 // Local miss -> provider ladder (mirror ttl, negative cache).
                 const r = await resolveViaProvider(name, { getCred: (k) => rawGet(k, state), setMirror: (k, v, t) => setMirror(k, v, t, state), isFresh: (n, t) => isMirrorFresh(n, t) });
@@ -2235,6 +2469,12 @@ export function register(ctx) {
             // resolution must ask for the secret deliberately.
             const names = rest;
             if (!names.length) return usage("lookup needs <name>...");
+            // `--no-cache` is documented for every verb that can hit the negative
+            // cache, and `lookup` can: a provider miss records the name for 300s, so
+            // a provider that got the credential back stayed invisible to `lookup`
+            // for five minutes with no way to force the question -- while `get
+            // --no-cache` answered instantly. Same flag, two behaviours.
+            if (noCache) for (const n of names) clearMisses(n);
             const hit = await lookupFirst(names, {
               localOnly: localOnly,
               forceProvider: forceProvider,
@@ -2249,6 +2489,20 @@ export function register(ctx) {
               process.exit(1);
             }
             if (hit.warning) writeErr(`f: ${hit.warning}\n`);
+            // `lookup` is what other ucks actually run, so the degraded state has
+            // to be testable HERE too, not only on `get` (fclidev/fcli-ucks#18).
+            //
+            // NOT exit 4 — deliberately. `lookup` is a multi-name resolver: it takes
+            // N candidate names and the first hit wins (f gh tries `host:port`, then
+            // the bare host), so a degraded hit is still the answer the caller asked
+            // for, and a non-zero exit would make a caller discard a usable token and
+            // report "no credential". Here the exit code answers "did I get a value?"
+            // and the degraded fact rides in the stdout row as a THIRD tab field:
+            //   <name>\t<source>\tdegraded   provider dropped it — this is the last copy
+            //   <name>\t<source>              healthy, or the milder (stale) outage case
+            // A separate FIELD rather than text inside the source, so `cut -f2` stays
+            // parseable. stderr keeps the human warning either way.
+            if (hit.degraded) writeOut(`${hit.name}\t${hit.source}\tdegraded\n`);
             if (lookupRaw) writeOut(hit.value);
             else if (lookupFd != null) {
               // Byte-exact delivery on a caller-provided fd, with NOTHING on
@@ -2290,7 +2544,8 @@ export function register(ctx) {
               writeOut(`export ${lookupEnv}='${String(hit.value).replace(/'/g, `'\\''`)}'\n`);
             } else if (lookupShow) {
               writeOut(`${hit.name}\t${hit.source}${hit.stale ? " (stale)" : ""}\n${hit.value}\n`);
-            } else {
+            } else if (!hit.degraded) {
+              // The degraded case already printed its three-field row above.
               writeOut(`${hit.name}\t${hit.source}${hit.stale ? " (stale)" : ""}\n`);
             }
             break;
@@ -2298,33 +2553,136 @@ export function register(ctx) {
           case "forget": {
             // Drop the mirror(s) + negative cache for a name so the next get
             // revalidates. Does not touch real local creds.
+            //
+            // THE GATE (fclidev/fcli-ucks#18). The warning on a degraded `get` used
+            // to advise `f creds forget <name>` as if it were cache eviction. The
+            // advice was destructive: in exactly that state the mirror IS the
+            // credential, so following it destroyed the secret. The wording is fixed
+            // upstream, but the command still obeyed the old habit — so the safety
+            // now lives in the command, not in prose a reader can skim past.
+            //
+            // The name-less sweep is the worst shape: it drops EVERY mirror, which
+            // includes the names no provider will serve again. Those are not caches.
             const names = rest.length ? rest : null;
             if (noCache || !names) clearMisses();
             const state = await requireUnlocked();
+            let refused = 0;
             if (!names) {
               const r = await daemonCall({ op: "ls" }, state.socket);
               // dropMirror also clears the provenance record; op() would exit(1)
               // on an entry that expired mid-sweep.
-              for (const n of (r.names ?? []).filter(isMirrorKey)) await dropMirror(n, state);
+              // A name-less sweep has no operator-confirmed name to destroy, so it
+              // stops at the one state that is certain WITHOUT asking a provider: a
+              // recorded "no provider has this name". See the per-name path below for
+              // why certainty is the only thing worth blocking on here.
+              const done = [];
+              for (const m of (r.names ?? []).filter(isMirrorKey)) {
+                const nm = mirrorName(m);
+                if (!force && providerAnsweredNo(nm)) {
+                  refused++;
+                  writeErr(`f: SKIPPED '${nm}' — a provider was asked and no longer has it, so its mirror is the ONLY copy\n`);
+                  continue;
+                }
+                await dropMirror(m, state);
+                done.push(nm);
+              }
+              for (const nm of done) {
+                clearMisses(nm);
+                writeOut(`forgot\t${nm}\n`);
+              }
+              if (refused) {
+                writeErr(
+                  `f: ${refused} mirror(s) SKIPPED: no provider will serve them, so each is the LAST\n` +
+                  `   COPY of that secret and forget would delete it for good.\n` +
+                  `   re-provision first (f creds set <name> <value>), or destroy one deliberately:\n` +
+                  `     f creds forget <name> --force\n` +
+                  `   dropped ${done.length} that a provider still answers for.\n`,
+                );
+                process.exitCode = 4;
+              }
               break;
             }
             for (const n of names) {
               const key = isMirrorKey(n) ? n : MIRROR_PREFIX + n;
-              // Ask before deleting, then report by the NAME the operator used.
-              // Deleting blind and catching was doubly wrong: op()'s process.exit
-              // is uncatchable, and the failure path printed the internal
-              // `mirror:<name>` key, which is not a name anyone typed.
+              const bareN = mirrorName(key);
+              // THE DELETE (issue #18). `forget` was the remedy the stale-mirror
+              // warning recommended, and in that state it destroys the credential — so
+              // the command, not the wording, had to change.
+              //
+              // Why refuse on a recorded verdict instead of re-asking the provider:
+              // the read that produced the warning already asked, and a provider outage
+              // probe can take seconds — a delete that spends them before saying "no"
+              // is worse than a refusal the operator can read. It also answers the case
+              // the provider cannot: a degraded read stamps its provenance at ~5s, so by
+              // the time anyone acts on the warning there is no attribution left to ask
+              // about. The verdict survives that; provenance does not.
+              //
+              // Two ways to confirm a destroy: `--force`, or typing the mirror's own key
+              // (`f creds forget mirror:<name>`) — the name the last copy actually lives
+              // under. Neither is reachable by accident from a "clear the cache" reflex,
+              // which is the behaviour this issue is about.
+              const verdict = providerAnsweredNo(bareN);
+              const confirmed = force || isMirrorKey(n);
+              if (!confirmed && verdict) {
+                refused++;
+                writeErr(
+                  `f: REFUSED to forget '${bareN}' — it is the LAST COPY of that secret.\n` +
+                  `  a provider was asked and said it no longer has '${bareN}', so this local mirror is\n` +
+                  `  the only copy left; deleting it cannot be undone and nothing can re-serve it.\n` +
+                  `  re-provision the authoritative value first:  f creds set ${bareN} <value>\n` +
+                  `  or, if you really mean to destroy it:        f creds forget ${bareN} --force\n`,
+                );
+                continue;
+              }
+              // daemonCall, not op(): op() process.exit(1)s internally, which no .catch()
+              // can intercept, and its failure path printed the internal `mirror:<name>`
+              // key rather than the name the operator typed.
               const exists = (await daemonCall({ op: "has", name: key }, state.socket).catch(() => ({ exists: false })))?.exists;
               if (exists) {
                 await dropMirror(key, state);
-                writeOut(`forgot\t${n}\n`);
+                // The verdict is consumed: the copy it described is gone, so keeping it
+                // would make every later read of a re-provisioned name argue about a
+                // mirror that no longer exists.
+                if (confirmed) recordVerdictIfKnown(bareN);
+                writeOut(`forgot\t${n}${confirmed ? "\t(confirmed: this mirror may have been the only copy)" : ""}\n`);
+                if (confirmed && verdict) {
+                  writeErr(
+                    `f: '${bareN}' WAS THE LAST COPY of that secret.\n` +
+                    `  a provider was recorded as no longer having it, so the mirror just deleted was the\n` +
+                    `  only copy left. Nothing can re-serve it, and this is not reversible.\n` +
+                    `  If you still have the value, store it now:  f creds set ${bareN} <value>\n`,
+                  );
+                  process.exitCode = 4;
+                }
               } else {
-                // Still clear provenance: a mirror that expired left its record.
+                // "no mirror" must mean no mirror (issue #18). Asking "does
+                // mirror:<name> exist?" is the wrong question: a degraded read stamps
+                // the mirror at ~5s, so by the time an operator acts on the warning the
+                // entry is gone and this branch reported `no mirror` while the name
+                // still resolved from the recorded verdict.
+                const staleVerdict = providerAnsweredNo(bareN);
                 clearMirrorSource(key);
-                writeOut(`no mirror\t${n}\n`);
+                await dropMirror(key, state);
+                if (staleVerdict) {
+                  recordVerdictIfKnown(bareN);
+                  writeOut(`no mirror\t${n}\t(cleared the recorded provider verdict too)\n`);
+                  writeErr(
+                    `f: '${bareN}' had a recorded "no provider has it" verdict, so it was still resolving\n` +
+                    `   from the mirror. Cleared — if that mirror was the only copy, the secret is\n` +
+                    `   gone: f creds set ${bareN} <value>\n`,
+                  );
+                  process.exitCode = 4;
+                } else {
+                  writeOut(`no mirror\t${n}\n`);
+                }
               }
-              clearMisses(n);
+              // `forget` exists to make the next read ask again. A leftover backoff
+              // entry would suppress exactly that: `f creds forget <name>` on a store
+              // whose provider still serves the name left it unresolvable for minutes,
+              // because the provider was never consulted.
+              clearMisses(bareN);
             }
+            if (refused) process.exitCode = 4;
             break;
           }
           case "request": {
@@ -2555,12 +2913,40 @@ export function register(ctx) {
 
               if (!localR?.exists && !mirrorR?.exists) {
                 // Say what IS true rather than the bare 'no such cred' that made a
-                // failed delete indistinguishable from 'never existed'.
-                writeErr(`f: no such cred: ${nm}\n  nothing in the box and no mirror under ${mirrorKey}\n  (a provider may still answer for it — check: f creds has ${nm})\n`);
+                // failed delete indistinguishable from 'never existed'. The provider
+                // hedge is only true when a provider was actually reached and still
+                // holds the name; after a degraded read the box just deleted its only
+                // copy, and "a provider may still answer for it" sends the operator
+                // off to re-mirror something that cannot come back (fclidev/fcli-ucks#18).
+                // The `has` + provenance check, NOT the ladder: a `rm` that printed
+                // "no such cred" just deleted the mirror, and with it the record of
+                // which provider produced it, so the ladder can no longer tell
+                // "provider dropped it" from "never existed" (fclidev/fcli-ucks#18).
+                const lcKey = isMirrorKey(nm) ? nm : MIRROR_PREFIX + nm;
+                const lcProv = mirrorSource(lcKey);
+                const lastCopy = !isMirrorKey(nm) && !!lcProv && (await providerHolds(nm, lcProv)) === false;
+                if (lastCopy) {
+                  writeErr(
+                    `f: nothing in the box and no mirror under ${mirrorKey}\n` +
+                    `  no provider has '${nm}' either — if a mirror was here it was the LAST COPY\n` +
+                    `  of that secret and nothing can re-serve it. Re-provision from the source:\n` +
+                    `    f creds set ${nm} <value>\n`,
+                  );
+                } else {
+                  writeErr(`f: nothing in the box and no mirror under ${mirrorKey}\n  (a provider may still answer for it — check: f creds has ${nm})\n`);
+                }
+                writeErr(`f: no such cred: ${nm}\n`);
                 process.exitCode = 1;
                 break;
               }
               let removedLocal = false, removedMirror = false;
+              // Provenance has to be read BEFORE the delete: dropMirror() calls
+              // clearMirrorSource(), so after the mirror is gone there is no record
+              // of which provider produced it — and without a recorded producer,
+              // resolveViaProvider reports a plain `no provider has it` miss rather
+              // than the degraded verdict. Asking the truth after destroying the
+              // evidence is how the old code always landed on the reassuring branch.
+              const mirrorProv = mirrorR?.exists ? mirrorSource(mirrorKey) : null;
               if (localR?.exists) { await op("rm", { name: localKey }); removedLocal = true; }
               // daemonCall via dropMirror, not op(): op() process.exit(1)s internally,
               // which no .catch() can intercept, so the honest notes below would
@@ -2571,11 +2957,53 @@ export function register(ctx) {
               }
               if (removedLocal) writeOut(`removed\t${nm}\n`);
               if (removedMirror) {
-                const prov = mirrorSource(mirrorKey);
+                // `prov` was captured by the caller before dropMirror() cleared it.
+                const prov = mirrorProv;
                 writeOut(`removed\t${mirrorKey}${prov ? `\t(mirror of ${prov})` : ""}\n`);
-                // The thing an operator needs to hear: the provider still serves this.
-                writeOut(`note\tthis only dropped the local cache — ${prov ?? "the provider"} still answers for '${nm}'; the next get re-mirrors it\n`);
-                writeOut(`note\tto stop it resolving, remove or rename it at the source${prov === "vaultwarden" ? ` (f vaultwarden has no delete yet: do it in the web vault)` : ""}\n`);
+                // What the operator needs to hear after a delete. This used to
+                // promise "the provider still answers for it" from the mirror's
+                // existence alone (fclidev/fcli-ucks#18) — the same conflation as the
+                // old `forget` advice, on the verb that actually deletes. In the
+                // degraded state the sentence is false and the value is already gone
+                // by the time it prints, so that branch says what happened instead.
+                //
+                // NOT gated on `force`: `force` is a pre-existing GLOBAL flag (it
+                // belongs to `files pack/unpack`), so gating here would let an
+                // unrelated `--force` bypass the safety. The destructive fact does not
+                // depend on intent — the value is gone either way — so this always
+                // tells the truth after the delete.
+                // What just got deleted, and what can honestly be said about it. The
+                // old note promised "the provider still answers for it" from the mirror's
+                // existence alone — the same conflation as the `forget` advice, on the
+                // verb that really deletes. Existence cannot support that claim, because
+                // the mirror exists in BOTH states and only one of them is re-mirrorable.
+                //
+                // So: a provider is consulted only when the mirror names the provider to
+                // consult, and only after the free answers have failed to settle it.
+                //   verdict "dropped"  a provider was asked and said no. Last copy: exit 4.
+                //   no provenance      nobody is recorded as owning this entry, so the box
+                //                      has always described it as a local cache and nothing
+                //                      more is claimable — in either direction.
+                //   otherwise          ask the named provider, once, through the ladder.
+                if (prov && providerAnsweredNo(nm)) {
+                  writeErr(
+                    `f: '${nm}' is GONE. no provider has it, so that mirror was the LAST COPY —\n` +
+                    `   nothing can re-serve it. re-provision from the source: f creds set ${nm} <value>\n`,
+                  );
+                  process.exitCode = 4;
+                } else {
+                  const still = !prov || !(await lastCopyStatus(nm, st, () => mirrorIsStale(nm, st)).catch(() => ({ degraded: false }))).degraded;
+                  if (still) {
+                    writeOut(`note\tthis only dropped the local cache — ${prov ?? "the provider"} still answers for '${nm}'; the next get re-mirrors it\n`);
+                    writeOut(`note\tto stop it resolving, remove or rename it at the source${prov === "vaultwarden" ? ` (f vaultwarden has no delete yet: do it in the web vault)` : ""}\n`);
+                  } else {
+                    writeErr(
+                      `f: '${nm}' is GONE. '${prov}' no longer has it, so that mirror was the LAST COPY\n` +
+                      `   — nothing can re-serve it. re-provision from the source: f creds set ${nm} <value>\n`,
+                    );
+                    process.exitCode = 4;
+                  }
+                }
               }
             }
             break;
@@ -2588,7 +3016,7 @@ export function register(ctx) {
             const nm = rest[0];
             if (!nm) return usage("has needs <name>");
             {
-              await requireUnlocked();
+              const st = await requireUnlocked();
               const r = await daemonCall({ op: "has", name: nm }, SOCKET);
               const mirrorKey = isMirrorKey(nm) ? nm : MIRROR_PREFIX + nm;
               const mirrorR = isMirrorKey(nm) ? r : await daemonCall({ op: "has", name: mirrorKey }, SOCKET).catch(() => ({ exists: false }));
@@ -2610,9 +3038,53 @@ export function register(ctx) {
                 // Naming what a bare `rm` would actually touch, so the mirror/cred
                 // distinction is answerable BEFORE deleting something. For a local
                 // value there is nothing to hedge: rm removes it, full stop.
-                const hint = src === "local"
-                  ? `f: rm ${nm} removes the local value (no provider mirror involved)`
-                  : `f: rm ${nm} removes only the mirror cache${src.startsWith("mirror:") ? ` (from ${src.slice(8)})` : ""} — the provider still answers for it`;
+                //
+                // The mirror branch must NOT assert "the provider still answers for
+                // it" on the mirror's existence alone (fclidev/fcli-ucks#18): the
+                // mirror also exists in the state where the provider has dropped the
+                // name, which is the one state where that sentence is false and the
+                // deletion is fatal. `has` is the verb an operator runs before
+                // deleting, so this hint was the last surface telling them a last
+                // copy was safe to drop.
+                let hint;
+                if (src === "local") {
+                  hint = `f: rm ${nm} removes the local value (no provider mirror involved)`;
+                  // A local value that ALSO has a mirror is provider-backed and never
+                  // reaches the ladder from here, so check it the way `get` does.
+                  if (await mirrorExistsFor(mirrorName(nm), st)) {
+                    const s = await lastCopyStatus(nm, st).catch(() => ({ degraded: false }));
+                    if (s.degraded) {
+                      hint = `f: rm ${nm} removes the local value AND its mirror — no provider has '${nm}', so the mirror is the LAST COPY (re-provision first: f creds set ${nm})`;
+                      process.exitCode = 4;
+                    }
+                  }
+                } else {
+                  // The recorded verdict first: it answers "was a provider asked, and
+                  // did it say no", it survives the ~5s expiry of the mirror it
+                  // describes, and it costs nothing. The ladder is the fallback, and
+                  // only when there IS a producer to have dropped the name — with no
+                  // provenance there is nobody to ask, and the ladder would spend a
+                  // provider round trip to return a plain miss.
+                  // Only a recorded "a provider was asked and says it no longer has it"
+                  // justifies calling this the last copy. An unreachable provider (no
+                  // verdict, or a `unknown` one) is the milder stale case: the next read
+                  // re-mirrors it, so the old wording stays true and the exit stays 0.
+                  // `lastCopyStatus` is the fallback for a name whose verdict expired
+                  // (it is not permanent): it asks the provider through the ladder, and
+                  // the ladder answers "degraded" only when a provider is reached and
+                  // says no — an unreachable provider yields the milder `stale` with no
+                  // flag, which keeps the original wording and exit 0.
+                  const s = providerAnsweredNo(mirrorName(nm))
+                    ? { degraded: true }
+                    : await lastCopyStatus(nm, st).catch(() => ({ degraded: false }));
+                  if (s.degraded) {
+                    hint = `f: rm ${nm} DELETES THE LAST COPY — no provider has '${nm}' any more, so this cannot be undone (re-provision first: f creds set ${nm})`;
+                    // One degraded state, one exit code, across get/has/rm/forget.
+                    process.exitCode = 4;
+                  } else {
+                    hint = `f: rm ${nm} removes only the mirror cache${src.startsWith("mirror:") ? ` (from ${src.slice(8)})` : ""} — the provider still answers for it`;
+                  }
+                }
                 writeErr(hint + "\n");
               }
             }
@@ -2707,7 +3179,10 @@ function usage(msg) {
       "    --local                          box only: never consult providers, and\n" +
       "                                     exit 1 on a local miss\n" +
       "    --vault                          skip local + mirror, revalidate with the\n" +
-      "                                     provider now (refuses to serve a stale mirror)\n" +
+      "                                     provider now; REFUSES a local mirror (exit\n" +
+      "                                     4, stdout EMPTY) when no provider has the\n" +
+      "                                     name any more - it never passes a mirror\n" +
+      "                                     off as the provider's answer\n" +
       "    --source                         print provenance to stderr\n" +
       "    --no-cache                       ignore/clear the negative cache first\n" +
       "                                    get exit codes: 0 served AND printed (needs\n" +
@@ -2722,10 +3197,11 @@ function usage(msg) {
       "                                     here: it cannot reveal a secret\n" +
       "  forget [name...]                drop provider mirror(s) + negative cache\n" +
       "                                    (no args = all mirrors). MIRRORS ARE\n" +
-      "                                    SECRETS: when a provider no longer has\n" +
-      "                                    a name its mirror is the ONLY copy and\n" +
-      "                                    forget deletes it for good - re-provision\n" +
-      "                                    with `set` first\n" +
+      "                                    SECRETS: when a provider no longer has a\n" +
+      "                                    name its mirror is the LAST COPY, so\n" +
+      "                                    forget REFUSES that name and exits 4.\n" +
+      "                                    Re-provision with `set` first, or pass\n" +
+      "                                    --force to delete it anyway\n" +
       "  request <name> [--timeout sec]  block until the cred is set elsewhere,\n" +
       "                                    then print it (default 300s; also waits\n" +
       "                                    for unlock if the daemon is locked;\n" +
@@ -2738,8 +3214,14 @@ function usage(msg) {
       "                                    mirrors show their provider + expiry;\n" +
       "                                    --json emits [{name, source, …}]\n" +
       "  rm <name>                       remove a cred; if <name> is only a provider\n" +
-      "                                    mirror, drops the cache and says the\n" +
-      "                                    provider still answers for it\n" +
+      "                                    mirror, drops the cache and says whether the\n" +
+      "                                    provider still answers for it - ASKED, never\n" +
+      "                                    assumed. When it does not, the mirror WAS the\n" +
+      "                                    credential: says so, and exits 4\n" +
+      "  has <name>                      answer 'what is this?' BEFORE deleting: local\n" +
+      "                                    vs mirror:<provider> + expiry, and what a bare\n" +
+      "                                    `rm` would touch. 0 exists, 1 absent, 4 the\n" +
+      "                                    mirror is the LAST COPY (no provider has it)\n" +
       "  providers [--dump]              list credential providers + their readiness\n" +
       "                                    (this was the separate `providers` uck; --dump\n" +
       "                                    prints the rows discovery consumes)\n" +

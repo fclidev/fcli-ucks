@@ -44,6 +44,79 @@
 
 ## [Unreleased]
 
+### Fixed
+- **`creds`: the degraded state no longer reaches the commands that ACT on it** (issue
+  #18, follow-up). The previous fix made a last-copy read exit 4 and reworded its
+  warning. That was necessary and not sufficient: the warning's own suggested remedy was
+  still an *executable* command, and the state stopped at the first read.
+
+  **What was actually wrong (each reproduced before it was fixed).**
+
+  1. **`f creds forget <name>` still deleted the credential.** Its handler began
+     `if (force) await dropMirror(key)`, where `force` was a pre-existing GLOBAL flag
+     belonging to `files pack/unpack`. Without it the command printed
+     `would remove the mirror — re-run with --force`, and **`--force` then deleted the
+     only copy**. One issue comment had asked for exactly this gate and it was never
+     written. `forget` now REFUSES (exit 4) a name a provider was reached about and no
+     longer has, explains that the mirror is the LAST COPY, and points at re-provisioning
+     (`f creds set <name> <value>`); `--force`, or typing the mirror key
+     (`forget mirror:<name>`), confirms the delete and it still exits 4 and names what
+     went with it. The name-less sweep — "clear the cache" — skips those names, drops the
+     rest, and exits 4 so it cannot read as a clean run.
+  2. **`f creds get X --vault` printed the mirror at exit 0, with no warning at all.** A
+     quieter, more trust-inspiring version of the reported bug: `--vault` means "the
+     provider's answer, now", and it fell through to a local file. It now refuses — exit
+     4, **stdout empty** — and names `f creds get X --secrets` as the way to ask for the
+     mirror on purpose.
+  3. **`has` promised, right before the delete, that "the provider still answers for
+     it".** That sentence is inferred from the mirror existing, and a mirror exists in
+     BOTH states; it is exactly false in the one that matters. `has` now reports
+     `rm <name> DELETES THE LAST COPY` and exits 4 there, keeping its original wording
+     where it is true.
+  4. **`rm <name>` printed "this only dropped the local cache — the provider still
+     answers for it; the next get re-mirrors it"** *after* the credential was already
+     gone. `rm` reads the verdict, asks the recorded provider when there is no verdict,
+     and only promises re-mirroring when a provider confirmed it; otherwise it exits 4 and
+     says the value is GONE.
+  5. **The degraded warning asserted a fact it had not established.** It appended
+     "another provider was unreachable, so this name is not negative-cached" on every
+     degraded read — including single-provider stores where nothing was unreachable and
+     the claim was fabricated. Removed; the message now states only what was observed.
+  6. **The last-copy verdict was never durable.** It lived on the mirror's `stale` flag,
+     and a degraded read stamps the mirror at ~5s so the next read revalidates. By the
+     time an operator read the warning and ran `forget`, the basis for the warning had
+     expired and `forget` saw a plain cache entry. Worse, the stopgap that looked like a
+     fix — `recordMiss` on that path — is a BACKOFF: `askProviders` honours a backoff by
+     answering later reads WITHOUT contacting the provider, so the ladder returned the
+     same stale mirror without `degraded` and `get` was exit 0 again, while a transient
+     outage left a permanent "no provider has it" claim that no provider coming back
+     could clear. Provider ANSWERS are now stored separately from backoffs, under
+     `seen:<name>` as `dropped` / `holds` / `unknown`, written by the real provider round
+     trip and cleared by a re-provision.
+
+  **Deliberate non-changes, so a future reader does not "fix" them.** A provider
+  *outage* is still not degraded and still exits 0. `lookup` stays exit 0 on a degraded
+  hit — a degraded hit is still the hit a multi-name caller wanted (`f gh` tries
+  `host:port`, then the bare host), so a non-zero exit would throw away a usable token;
+  the state now rides in `lookup`'s own output as a third tab field, `name<TAB>source` +
+  `degraded`, so it is testable without matching stderr prose. `f creds forget` performs
+  NO provider call in its delete path: an outage probe can take seconds, and a delete
+  that spends them before saying "no" is worse than a refusal the operator can read.
+
+  Exit codes now mean one state per verb: 4 = degraded, everywhere (`get` serves the
+  last copy, `has` is about to let you delete one, `rm` deleted one, `forget` refused,
+  `--vault` refused to impersonate the provider).
+
+  Tests: `creds/test/stale-mirror-degraded.test.mjs` extended to 10 cases (adds the
+  exit-code's identity, the outage case, `--vault`, `lookup`, and a healthy-read
+  regression guard) and `creds/test/last-copy-delete-guard.test.mjs` added with 11 cases
+  over the delete verbs and the re-provisioning remedy. Both files are RED on the
+  unfixed tree and green after, and the existing 169 creds assertions are unchanged.
+  Also shipped: `creds/test/stale-mirror-surface.probe.mjs`, an executable measurement
+  of the whole surface (44 assertions, `node creds/test/stale-mirror-surface.probe.mjs`,
+  deliberately not `*.test.mjs` so `node --test` ignores it). Most consequences below were
+  only visible as output text, and text is what an operator actually reads.
+
 ## [0.4.3]
 
 ### Fixed

@@ -37,7 +37,11 @@
 // the exact shape that produces the warning at providers.js:885). Nothing here
 // reaches a network or a real ~/.f.
 //
-// The three tests are deliberately order-dependent: (1) establishes the degraded
+// Cases (1)-(3) are the issue's two claims plus the premise they need. (4)-(8) pin
+// what the fix had to touch to make them true (the exit code's identity, `--vault`,
+// `lookup`) and the states that must NOT change (a provider outage, a healthy read).
+//
+// The tests are deliberately order-dependent: (1) establishes the degraded
 // state, (2) pins its exit status, (3) compares the advice on the two surfaces
 // for the SAME state, so it cannot pass by weakening (1).
 
@@ -80,8 +84,13 @@ fs.writeFileSync(PROVIDER, `import fs from "node:fs";
 const mode = () => { try { return fs.readFileSync(${JSON.stringify(MODE)}, "utf8").trim(); } catch { return "unknown"; } };
 export const credentialProvider = {
   name: ${JSON.stringify(PROV_NAME)},
-  // "serving" -> holds the name; "dropped" -> no longer has it (a real miss)
-  resolve: async (name) => (name === ${JSON.stringify(NAME)} && mode() === "serving") ? ${JSON.stringify(MIRROR_VALUE)} : null,
+  // "serving" -> holds the name; "dropped" -> no longer has it (a real miss);
+  // "boom" -> unreachable, which is the milder stale case and must stay exit 0.
+  resolve: async (name) => {
+    const m = mode();
+    if (m === "boom") throw new Error("simulated provider outage");
+    return (name === ${JSON.stringify(NAME)} && m === "serving") ? ${JSON.stringify(MIRROR_VALUE)} : null;
+  },
   status: async () => ({ ready: true, note: "test provider" }),
 };
 `);
@@ -225,6 +234,89 @@ await t("(3) the stale-mirror warning does not advise deleting the last copy of 
   assert.match(plain.err, /f creds set/i,
     "a degraded read should point at re-provisioning (`f creds set <name>`) " +
     `rather than at deletion. stderr: ${JSON.stringify(plain.err)}`);
+});
+
+/* --------------------------------------------------------------------------
+ * The three cases above pin the two claims of the issue. The rest of the file
+ * pins what the fix had to touch to make those claims true, and — just as
+ * important — the states that must NOT change.
+ *
+ * Two of these are not new behaviour; they are the fix for defects found while
+ * wiring it up, and each says so.
+ * ------------------------------------------------------------------------ */
+
+// 4 is "degraded". It must be 4 and not merely "some non-zero": 1 already means
+// "no such cred" and a caller that treats 1 as absent would delete-and-recreate a
+// credential that is present-but-unbacked.
+await t("(4) the degraded exit code is 4 specifically, not just non-zero", () => {
+  writeMode("dropped");
+  const r = run(["get", NAME, "--secrets"], { allowFail: true });
+  assert.equal(r.code, 4,
+    `degraded should exit 4 (1 = no such cred, 3 = locked, 5 = redacted). rc=${r.code} stderr: ${JSON.stringify(r.err)}`);
+});
+
+// The outage path is NOT degraded: an unreachable provider has proved nothing about
+// the name, so serving the mirror stays a success. If this regresses, every vault
+// hiccup becomes a store-wide failure for any script that checks `$?`.
+await t("(5) provider UNREACHABLE is the milder stale case: still exit 0, still serves", () => {
+  writeMode("boom");
+  const r = run(["get", NAME, "--secrets"], { allowFail: true });
+  assert.equal(r.code, 0,
+    `an outage is not a lost source of truth and must stay exit 0. rc=${r.code} stderr: ${JSON.stringify(r.err)}`);
+  assert.ok(r.out.includes(MIRROR_VALUE), `the mirror must still be served: ${JSON.stringify(r.out)}`);
+  assert.doesNotMatch(r.err, /ONLY remaining copy/i,
+    `the last-copy warning is for "provider says no", not "provider unreachable": ${JSON.stringify(r.err)}`);
+  writeMode("serving");
+  run(["get", NAME, "--secrets"], { allowFail: true });   // re-seed for the cases below
+  writeMode("dropped");
+});
+
+// `--vault` means "the provider's answer, now". It used to fall through to the
+// mirror and exit 0 with no warning at all — a quieter, more trust-inspiring version
+// of the exact bug this issue reports.
+await t("(6) --vault REFUSES to pass a mirror off as the provider's answer", () => {
+  writeMode("dropped");
+  const r = run(["get", NAME, "--vault", "--secrets"], { allowFail: true });
+  assert.notEqual(r.code, 0, `--vault on a degraded read must not report success. rc=${r.code}`);
+  assert.equal(r.code, 4, `--vault should use the degraded code, so 4 means one state per verb. rc=${r.code}`);
+  // The value is the point of this case: --vault asked for the provider's word and
+  // there isn't one, so stdout must be empty. A script that captured it would be
+  // storing a mirror while believing it held a freshly validated secret.
+  assert.equal(r.out, "",
+    `--vault must print nothing rather than a mirror dressed up as a provider hit: ${JSON.stringify(r.out)}`);
+  assert.match(r.err, /REFUSED|NOT the provider/i, `must say why: ${JSON.stringify(r.err)}`);
+});
+
+// `lookup` is what other ucks run, so the degraded state has to be readable there.
+// Exit stays 0 on purpose (a degraded hit is still the hit a multi-name caller
+// wanted); the state rides in the stdout row so it is testable without stderr prose.
+await t("(7) lookup carries the degraded state in its own output", () => {
+  writeMode("dropped");
+  const r = run(["lookup", NAME], { allowFail: true });
+  assert.equal(r.code, 0, `a degraded hit is still the answer; lookup must not fail it. rc=${r.code}`);
+  assert.match(r.out, /\tdegraded\s*$/,
+    `the row must carry a third field, so a caller can test it: ${JSON.stringify(r.out)}`);
+  assert.ok(!r.out.includes(MIRROR_VALUE), `lookup must not print the value by default: ${JSON.stringify(r.out)}`);
+  const fields = r.out.trim().split("\t");
+  assert.equal(fields[0], NAME, `field 1 stays the name: ${JSON.stringify(r.out)}`);
+  assert.equal(fields.length, 3, `exactly name/source/degraded: ${JSON.stringify(r.out)}`);
+});
+
+await t("(8) a HEALTHY read is untouched: exit 0, no degraded marker anywhere", () => {
+  writeMode("serving");
+  const g = run(["get", NAME, "--secrets"]);
+  assert.equal(g.code, 0, `healthy reads must stay exit 0: ${JSON.stringify(g)}`);
+  // NOT /degraded/: the refusal text deliberately contains that word ("it is DEGRADED,
+  // a local mirror is NOT the provider's answer"), so a message-based check here would
+  // pass vacuously. --vault is pinned by name in case (6) instead.
+  assert.doesNotMatch(g.err, /ONLY remaining copy|no provider has/i,
+    `no degraded noise on a live hit: ${JSON.stringify(g.err)}`);
+  const l = run(["lookup", NAME]);
+  assert.doesNotMatch(l.out, /degraded/, `healthy lookup keeps two fields: ${JSON.stringify(l.out)}`);
+  const h = run(["has", NAME]);
+  assert.equal(h.code, 0, `has on a backed mirror must stay exit 0: ${JSON.stringify(h)}`);
+  assert.match(h.err, /still answers for it/, `the reassuring note stays where it is TRUE: ${JSON.stringify(h.err)}`);
+  writeMode("dropped");
 });
 
 /* ------------------------------------------------------------------ teardown */
