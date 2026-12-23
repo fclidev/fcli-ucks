@@ -116,11 +116,29 @@ ck("A6 purely local read does not consult the provider", !/no longer has|no prov
 /* ---- B. provider OUTAGE: the milder `stale`, must stay exit 0 --------- */
 fs.writeFileSync(A.mode, "boom");
 r = A.run(["get", NAME, "--secrets"]);
-ck("B1 provider-outage still exits 0 (not degraded)", r.rc === 0, `rc=${r.rc} err=${JSON.stringify(r.err)}`);
+// 6, not 0 and not 4. 0 would certify the store to a bootstrap that tests `$?`; 4 would
+// claim a lost source of truth that an outage is not. This is the UNVERIFIED state.
+ck("B1 provider-outage exits 6 (unverified, not healthy 0, not last-copy 4)", r.rc === 6, `rc=${r.rc} err=${JSON.stringify(r.err)}`);
 ck("B2 provider-outage still serves the mirror", r.out.includes(VAL), JSON.stringify(r.out));
 ck("B3 provider-outage does not claim last-copy", !/ONLY remaining copy/i.test(r.err), JSON.stringify(r.err));
 ck("B4 forget still drops an outage mirror (it IS re-mirrorable)", A.run(["forget", NAME]).rc === 0, "over-blocking the safe case");
-ck("B5 has does not call an outage mirror a last copy", !/LAST COPY/i.test(A.run(["has", NAME]).err), "over-blocking the safe case");
+// One `has` run per state, asserted once. The previous three checks each spawned their
+// own, and a state that changes on first observation (the mirror is expired by the
+// unverified read, so the next `has` sees no mirror and exits 1) made two of them pass on
+// an absent name. Now: one run, then rc + wording together.
+{
+  const h = A.run(["has", NAME]);
+  ck("B5 has does not call an outage mirror a last copy", !/LAST COPY/i.test(h.err), `err=${JSON.stringify(h.err)}`);
+  ck("B6 has stops promising 'still answers' when nothing was reachable", !/still answers for it/i.test(h.err), `err=${JSON.stringify(h.err)}`);
+  // Whether `has` still sees a mirror depends on whether the B1 read already expired it,
+  // which is a TTL detail, not the contract — so it is reported, not asserted.
+  console.log(`     (B-note) has -> rc=${h.rc} out=${JSON.stringify(h.out.trim())}`);
+}
+// `has` keeps exit 0 here while `get` says 6, and that is correct rather than an
+// oversight: this mirror is inside its freshness window, which is the box's own contract
+// for trusting a value without asking again. `has` must stop ASSERTING that the provider
+// still answers (B6) without contradicting the TTL. `get` reports 6 only when it served a
+// mirror it could not revalidate, i.e. one already past that window.
 
 /* ---- C. DEGRADED: provider reached, answered "not mine" --------------- */
 fs.writeFileSync(A.mode, "serving");

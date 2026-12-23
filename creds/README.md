@@ -110,6 +110,16 @@ Rules that decide what an operator sees when something breaks:
   `f creds get X` into a config stored the prose as a live credential, and a caller that
   noticed the string was not a token reported a **live PAT as revoked**. Exit codes for `get`
   are now `0` printed, `5` redacted (exists), `4` degraded, `1` no such cred, `3` locked.
+- **Three exit codes grade how much a read can be trusted, not just whether it worked.**
+  `0` a provider (or the box) confirmed the value; `4` DEGRADED — a provider was reached
+  and says it no longer has the name, so the mirror is the LAST COPY and deleting it is
+  unrecoverable; `6` UNVERIFIED — the mirror could not be revalidated at all (provider
+  down, or silent past `PROVIDER_TIMEOUT_MS`, 5000 ms, override
+  `F_CREDS_PROVIDER_TIMEOUT_MS`). The value is printed in both 4 and 6: this grades the
+  evidence, it does not withhold the credential. `get`, `has` and `rm` agree on the
+  number; `lookup` reports it in its output instead of its exit code. A provider timeout
+  is NEVER recorded as "no provider has it" — silence is not a denial — so an outage can
+  never block a delete or outlive the outage.
 - **A degraded mirror (no provider has the name any more) exits `f creds get` with 4 and
   carries `degraded: true`** — the mirror being served is the LAST COPY, so deleting it
   destroys the credential. Provider *unreachable* is the milder case: `stale`, no

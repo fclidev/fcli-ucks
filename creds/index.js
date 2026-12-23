@@ -33,7 +33,12 @@ const DEFAULT_TTL = 600; // 10 min
 //   5 REDACTED — the cred EXISTS and resolved, but --secrets was not passed, so
 //     nothing was printed. Added because a redacted read used to exit 0 with a
 //     plausible string on stdout, which is how a live PAT got reported as revoked.
+//   6 UNVERIFIED — served from a mirror that could NOT be revalidated this read (the
+//     provider was unreachable, timed out, or nothing was reached). NOT 4: nothing said
+//     the value is stale, so it may be perfectly current; but 0 would certify a store as
+//     healthy on the strength of a local file nothing confirmed.
 const REDACTED_EXIT = 5;
+const UNVERIFIED_EXIT = 6;
 
 /* --------------------------------------------------------- broken-pipe safety */
 /*
@@ -332,7 +337,13 @@ export async function lookupCred(name, opts = {}) {
       // A stale mirror is still the answer, but say so — callers print `source`.
       // `degraded` rides along so in-process callers (f gh, f fj, other ucks)
       // can test the state instead of string-matching the warning.
-      return { value: res.value, source: res.mirror ? `mirror (${res.mirror})` : `${res.provider}:${name}`, warning: res.warning, degraded: res.degraded === true };
+      return {
+        value: res.value,
+        source: res.mirror ? `mirror (${res.mirror})` : `${res.provider}:${name}`,
+        warning: res.warning,
+        degraded: res.degraded === true,
+        unverified: res.unverified === true && res.degraded !== true,
+      };
     }
     if (res.error) return { error: `provider '${res.provider}' failed: ${res.error}` };
     if (res.none) return { missing: true, note: res.note };
@@ -386,7 +397,17 @@ export async function lookupFirst(names, opts = {}) {
  * @param fresh  freshness predicate handed to the ladder (default `isMirrorFresh`,
  *               so a mirror inside its TTL answers locally with no provider round
  *               trip — the cheap answer for a healthy read).
- * @returns {Promise<{degraded: boolean, provider: string|null, warning?: string}>}
+ * @returns {Promise<{degraded: boolean, unverified?: boolean, provider: string|null,
+ *                    warning?: string}>}
+ *   `degraded`   — a provider was REACHED and says nothing backs this name any more.
+ *                  The mirror is the last copy; unrecoverable. Exit 4.
+ *   `unverified` — no provider confirmed the value this read (outage, timeout, or
+ *                  nothing reached). The value may be current; it is simply not
+ *                  confirmed, and the next read will ask again. Exit 6.
+ * Exactly one of the two is ever true. A caller that only asks "is this store provably
+ * healthy?" tests `degraded || unverified`; a caller that decides whether to DELETE
+ * something must test `degraded` alone, because an unverified mirror is recoverable and
+ * must stay an ordinary, deletable cache entry.
  */
 export async function lastCopyStatus(name, state, fresh = isMirrorFresh) {
   const st = state ?? (await requireUnlocked());
@@ -398,7 +419,7 @@ export async function lastCopyStatus(name, state, fresh = isMirrorFresh) {
   // expiry a degraded read stamps on its mirror — the window in which an operator is
   // most likely to be reading the warning and reaching for `forget`.
   if (providerAnsweredNo(bare) && mirrorSource(MIRROR_PREFIX + bare)) {
-    return { degraded: true, provider: mirrorSource(MIRROR_PREFIX + bare) };
+    return { degraded: true, unverified: false, provider: mirrorSource(MIRROR_PREFIX + bare) };
   }
   // Otherwise ask the ladder. It answers locally when the mirror is fresh, so a
   // healthy read pays nothing; and it declines to judge a mirror with no recorded
@@ -411,6 +432,14 @@ export async function lastCopyStatus(name, state, fresh = isMirrorFresh) {
   if (r.degraded === true) {
     return {
       degraded: true,
+      provider: r.provider ?? mirrorSource(MIRROR_PREFIX + bare) ?? null,
+      warning: r.warning,
+    };
+  }
+  if (r.unverified === true) {
+    return {
+      degraded: false,
+      unverified: true,
       provider: r.provider ?? mirrorSource(MIRROR_PREFIX + bare) ?? null,
       warning: r.warning,
     };
@@ -1487,7 +1516,13 @@ async function rawLookup(name, state) {
   });
   if (res.value != null) {
     const buf = Buffer.isBuffer(res.value) ? res.value : Buffer.from(String(res.value), "utf8");
-    return { value: buf, source: res.mirror ? `mirror (${res.mirror})` : `${res.provider}:${name}`, warning: res.warning };
+    return {
+      value: buf,
+      source: res.mirror ? `mirror (${res.mirror})` : `${res.provider}:${name}`,
+      warning: res.warning,
+      degraded: res.degraded === true,
+      unverified: res.unverified === true && res.degraded !== true,
+    };
   }
   if (res.error) return { error: `provider '${res.provider}' failed: ${res.error}` };
   const mirrored = await daemonCall({ op: "get", name: MIRROR_PREFIX + name, b64: true }, state.socket);
@@ -2398,7 +2433,14 @@ export function register(ctx) {
                   writeErr(`f: ${direct.error ?? `no such cred: ${name}`}\n`);
                   process.exit(1);
                 }
-                if (r.error) { writeErr(`f: provider '${r.provider}' failed: ${r.error}\n`); process.exit(1); }
+                if (r.error) {
+                  // A provider was reached and could not answer, and there is NO local
+                  // value or mirror to fall back on (the mirror-backed case returns a
+                  // value and lands on `unverified` below). The documented meaning of 1
+                  // is "no such cred / provider failure", so this keeps that contract.
+                  writeErr(`f: provider '${r.provider}' failed: ${r.error}\n`);
+                  process.exit(1);
+                }
                 if (r.miss) { writeErr(`f: no such cred: ${name} (no provider has it either)\n`); process.exit(1); }
                 value = r.value;
                 src = r.mirror ? `vault:${mirrorName(MIRROR_PREFIX + name)} (${r.mirror}${r.warning ? ", " + r.warning : ""})`
@@ -2422,6 +2464,9 @@ export function register(ctx) {
                 // provider". process.exitCode, not process.exit(): the value
                 // printed above flushes through the same path every other get uses.
                 if (r.degraded) process.exitCode = 4;
+                // 6, not 0, and not 4 (see UNVERIFIED_EXIT). The value is printed either
+                // way — this is a verdict about evidence, not a refusal to serve.
+                else if (r.unverified) process.exitCode = UNVERIFIED_EXIT;
               }
             }
 
@@ -2498,11 +2543,19 @@ export function register(ctx) {
             // for, and a non-zero exit would make a caller discard a usable token and
             // report "no credential". Here the exit code answers "did I get a value?"
             // and the degraded fact rides in the stdout row as a THIRD tab field:
-            //   <name>\t<source>\tdegraded   provider dropped it — this is the last copy
-            //   <name>\t<source>              healthy, or the milder (stale) outage case
+            //   <name>\t<source>\tdegraded     provider dropped it — this is the last copy
+            //   <name>\t<source>\tunverified   nobody could confirm it (outage/timeout)
+            //   <name>\t<source>               a provider confirmed it, or a box hit
             // A separate FIELD rather than text inside the source, so `cut -f2` stays
             // parseable. stderr keeps the human warning either way.
+            //
+            // `unverified` is in the row for the same reason `degraded` is: an outage
+            // means the value was served from a local file and nothing confirmed it, and
+            // a caller that pipes credentials into a config needs to be able to see that
+            // it is consuming an unconfirmed value. It still does NOT change the exit
+            // code, for the multi-name reason above.
             if (hit.degraded) writeOut(`${hit.name}\t${hit.source}\tdegraded\n`);
+            else if (hit.unverified) writeOut(`${hit.name}\t${hit.source}\tunverified\n`);
             if (lookupRaw) writeOut(hit.value);
             else if (lookupFd != null) {
               // Byte-exact delivery on a caller-provided fd, with NOTHING on
@@ -2960,18 +3013,6 @@ export function register(ctx) {
                 // `prov` was captured by the caller before dropMirror() cleared it.
                 const prov = mirrorProv;
                 writeOut(`removed\t${mirrorKey}${prov ? `\t(mirror of ${prov})` : ""}\n`);
-                // What the operator needs to hear after a delete. This used to
-                // promise "the provider still answers for it" from the mirror's
-                // existence alone (fclidev/fcli-ucks#18) — the same conflation as the
-                // old `forget` advice, on the verb that actually deletes. In the
-                // degraded state the sentence is false and the value is already gone
-                // by the time it prints, so that branch says what happened instead.
-                //
-                // NOT gated on `force`: `force` is a pre-existing GLOBAL flag (it
-                // belongs to `files pack/unpack`), so gating here would let an
-                // unrelated `--force` bypass the safety. The destructive fact does not
-                // depend on intent — the value is gone either way — so this always
-                // tells the truth after the delete.
                 // What just got deleted, and what can honestly be said about it. The
                 // old note promised "the provider still answers for it" from the mirror's
                 // existence alone — the same conflation as the `forget` advice, on the
@@ -2992,16 +3033,28 @@ export function register(ctx) {
                   );
                   process.exitCode = 4;
                 } else {
-                  const still = !prov || !(await lastCopyStatus(nm, st, () => mirrorIsStale(nm, st)).catch(() => ({ degraded: false }))).degraded;
-                  if (still) {
-                    writeOut(`note\tthis only dropped the local cache — ${prov ?? "the provider"} still answers for '${nm}'; the next get re-mirrors it\n`);
-                    writeOut(`note\tto stop it resolving, remove or rename it at the source${prov === "vaultwarden" ? ` (f vaultwarden has no delete yet: do it in the web vault)` : ""}\n`);
-                  } else {
+                  const s2 = !prov
+                    ? { degraded: false }
+                    : await lastCopyStatus(nm, st, () => mirrorIsStale(nm, st)).catch(() => ({ degraded: false }));
+                  if (s2.unverified) {
+                    // "the next get re-mirrors it" is a promise about a provider nobody
+                    // reached. The cache really was dropped; whether anything will
+                    // re-supply it is exactly what is unknown.
+                    writeOut(`note\tthis only dropped the local cache for '${nm}' — UNVERIFIED: no provider was reachable,\n` +
+                      `      so nothing can confirm it still has this name. The next get will ask again.\n`);
+                    process.exitCode = UNVERIFIED_EXIT;
+                  } else if (s2.degraded) {
                     writeErr(
                       `f: '${nm}' is GONE. '${prov}' no longer has it, so that mirror was the LAST COPY\n` +
                       `   — nothing can re-serve it. re-provision from the source: f creds set ${nm} <value>\n`,
                     );
                     process.exitCode = 4;
+                  } else {
+                    // Reached and confirmed (or there was no producer to lose): the
+                    // original note is the honest one, and it is the outcome the operator
+                    // wants from a cache eviction.
+                    writeOut(`note\tthis only dropped the local cache — ${prov ?? "the provider"} still answers for '${nm}'; the next get re-mirrors it\n`);
+                    writeOut(`note\tto stop it resolving, remove or rename it at the source${prov === "vaultwarden" ? ` (f vaultwarden has no delete yet: do it in the web vault)` : ""}\n`);
                   }
                 }
               }
@@ -3081,7 +3134,23 @@ export function register(ctx) {
                     hint = `f: rm ${nm} DELETES THE LAST COPY — no provider has '${nm}' any more, so this cannot be undone (re-provision first: f creds set ${nm})`;
                     // One degraded state, one exit code, across get/has/rm/forget.
                     process.exitCode = 4;
+                  } else if (s.unverified) {
+                    // NOT "the provider still answers for it": nothing was reached, so the
+                    // box has no evidence either way, and `has` is exactly the command an
+                    // operator runs to obtain that evidence before deleting. Confidence
+                    // reported here is worse than no confidence.
+                    //
+                    // Exit 6 with `get`, on purpose. Both verbs are being asked the same
+                    // question — "can anything confirm this value?" — and on an outage the
+                    // answer is no, whether or not the mirror happens to be inside its
+                    // freshness window. The window says how long a value may be SERVED
+                    // without asking; it has never claimed that anyone was asked.
+                    hint = `f: rm ${nm} removes the mirror cache — UNVERIFIED: no provider was reachable to confirm it still has '${nm}' (ask again: f creds has ${nm})`;
+                    process.exitCode = UNVERIFIED_EXIT;
                   } else {
+                    // Reached and confirmed: the original note is TRUE here, and a
+                    // provider that answers for the name is why this is a cache drop
+                    // rather than a deletion.
                     hint = `f: rm ${nm} removes only the mirror cache${src.startsWith("mirror:") ? ` (from ${src.slice(8)})` : ""} — the provider still answers for it`;
                   }
                 }
@@ -3192,6 +3261,10 @@ function usage(msg) {
       "                                     4 DEGRADED - served from the last mirror\n" +
       "                                     because no provider has the name (the value\n" +
       "                                     IS printed, but nothing backs it any more);\n" +
+      "                                     6 UNVERIFIED - served from a mirror that\n" +
+      "                                     could NOT be revalidated (provider down or\n" +
+      "                                     silent >5000ms): the value IS printed, but\n" +
+      "                                     nothing currently confirms it;\n" +
       "                                     1 no such cred; 3 locked\n" +
       "                                    NB --raw is a `lookup` flag and is refused\n" +
       "                                     here: it cannot reveal a secret\n" +
@@ -3217,11 +3290,13 @@ function usage(msg) {
       "                                    mirror, drops the cache and says whether the\n" +
       "                                    provider still answers for it - ASKED, never\n" +
       "                                    assumed. When it does not, the mirror WAS the\n" +
-      "                                    credential: says so, and exits 4\n" +
+      "                                    credential: says so, and exits 4; when nobody\n" +
+      "                                    is reachable it says UNVERIFIED and exits 6\n" +
       "  has <name>                      answer 'what is this?' BEFORE deleting: local\n" +
       "                                    vs mirror:<provider> + expiry, and what a bare\n" +
       "                                    `rm` would touch. 0 exists, 1 absent, 4 the\n" +
-      "                                    mirror is the LAST COPY (no provider has it)\n" +
+      "                                    mirror is the LAST COPY (a provider says so),\n" +
+      "                                    6 UNVERIFIED (no provider was reachable)\n" +
       "  providers [--dump]              list credential providers + their readiness\n" +
       "                                    (this was the separate `providers` uck; --dump\n" +
       "                                    prints the rows discovery consumes)\n" +

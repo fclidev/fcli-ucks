@@ -45,8 +45,59 @@
 ## [Unreleased]
 
 ### Fixed
-- **`creds`: the degraded state no longer reaches the commands that ACT on it** (issue
-  #18, follow-up). The previous fix made a last-copy read exit 4 and reworded its
+- **`creds`: an unreachable provider no longer certifies a healthy store — new exit 6,
+  UNVERIFIED** (issue #18 consequence 1, second half). The first follow-up made a
+  provider that ANSWERED "not mine" exit 4 and fixed what the delete verbs said. The other
+  half of the same consequence was still open: a provider that could not be reached at all
+  served the mirror at **exit 0**, which is precisely the test the fleet worker bootstrap
+  uses to prove its credentials. Measured on the shipped code:
+
+  | read, during a provider outage | before | now |
+  |---|---|---|
+  | `get X --secrets` | 0, value, "serving the last mirror" | **6**, same value, "serving the last mirror UNVERIFIED" |
+  | `has X` | 0, "the provider still answers for it" | **6**, "no provider was reachable to confirm it" |
+  | `lookup X` | 0, `X\tmirror (stale)` | 0, `X\tmirror (stale)\tunverified` |
+  | `forget X` | 0, deletes | **0, still deletes** (unchanged, deliberately) |
+
+  `0` now means a provider (or the box) confirmed the value; `4` means a provider was
+  reached and says the mirror is the LAST COPY; `6` means nobody could confirm it. The
+  value is still printed for 4 and 6 — these grade the EVIDENCE, they do not withhold the
+  credential. `get`, `has` and `rm` use the same number for the same state.
+
+  **Why 6 and not 4, and why not non-zero-for-anything.** A caller that only asks "is this
+  store provably healthy?" tests `degraded || unverified`; a caller that decides whether to
+  DELETE must test `degraded` alone. An outage recovers by itself on the next read; a
+  dropped credential never does. Folding them into one code would make every vault hiccup
+  read as an unrecoverable loss, which is a worse failure than the one being fixed.
+
+  **The timeout this required, and a bug it exposed.** `resolve` is an arbitrary async
+  function supplied by a plugin and nothing bounded it: measured, a provider that never
+  settled did not produce a slow read, it produced NO read — `f creds get` hung until
+  killed at 15s. "Unreachable" and "silent" were the same emergency with opposite
+  symptoms. Provider reads are now bounded by `PROVIDER_TIMEOUT_MS` (**5000 ms**,
+  `F_CREDS_PROVIDER_TIMEOUT_MS`): one authenticated round trip is what a credential read
+  costs, so past that a process is stuck, not slow. A timeout is reported through the same
+  channel as an error, because both mean "could not answer", and it is never recorded as a
+  miss. Two failures found while wiring this: the deadline timer was `unref()`'d, so node
+  exited with **13** and an "unsettled top-level await" page instead of reporting the
+  timeout (an idle event loop is exactly what a hung provider looks like, so the timer must
+  be able to outlive one); and the unverified read left the mirror's freshness window
+  intact, which would have served the same unconfirmed value at exit 0 for the rest of the
+  TTL — the certification problem moved from one read to the next. The mirror's ENTRY now
+  expires (its value is never touched), so the next read asks again, and a provider coming
+  back restores exit 0.
+
+  **Unchanged on purpose**: `forget` performs no provider call, so an outage store stays
+  maintainable and a delete never waits behind a vault that is down — the read reports 6
+  while the delete stays 0. A timeout leaves a `unknown` verdict, never `dropped`, so a
+  network blip can never make a mirror undeletable or a healthy token look lost.
+
+  Tests: 5 new cases in `last-copy-delete-guard.test.mjs` (outage is 6, healing, the
+  timeout, no verdict from a timeout, an in-window mirror) and 3 in
+  `stale-mirror-degraded.test.mjs` (6-vs-4-vs-0 identity of the code, the hang, the
+  documented 5000 ms default). The probe is 47 assertions. All green; the outage cases are
+  RED on the pre-change tree.
+ The previous fix made a last-copy read exit 4 and reworded its
   warning. That was necessary and not sufficient: the warning's own suggested remedy was
   still an *executable* command, and the state stopped at the first read.
 

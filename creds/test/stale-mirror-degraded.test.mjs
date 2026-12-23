@@ -89,6 +89,10 @@ export const credentialProvider = {
   resolve: async (name) => {
     const m = mode();
     if (m === "boom") throw new Error("simulated provider outage");
+    // Never settles: the shape a hung vault or a dead network actually produces. No
+    // timer here, so nothing keeps the event loop alive — the read ends when the
+    // ladder's own deadline fires, which is the behaviour under test.
+    if (m === "hang") return new Promise(() => {});
     return (name === ${JSON.stringify(NAME)} && m === "serving") ? ${JSON.stringify(MIRROR_VALUE)} : null;
   },
   status: async () => ({ ready: true, note: "test provider" }),
@@ -258,14 +262,28 @@ await t("(4) the degraded exit code is 4 specifically, not just non-zero", () =>
 // The outage path is NOT degraded: an unreachable provider has proved nothing about
 // the name, so serving the mirror stays a success. If this regresses, every vault
 // hiccup becomes a store-wide failure for any script that checks `$?`.
-await t("(5) provider UNREACHABLE is the milder stale case: still exit 0, still serves", () => {
+await t("(5) provider UNREACHABLE is UNVERIFIED: exit 6, still serves, and is NOT called a last copy", () => {
   writeMode("boom");
   const r = run(["get", NAME, "--secrets"], { allowFail: true });
-  assert.equal(r.code, 0,
-    `an outage is not a lost source of truth and must stay exit 0. rc=${r.code} stderr: ${JSON.stringify(r.err)}`);
+  // The contract this case exists to pin, and it has two halves that must not collapse.
+  //
+  // NOT 0: `rc == 0` is how the fleet worker bootstrap asks "is the credential store
+  // usable?", and on an outage the value came from a local file that nothing
+  // revalidated. Serving it is right; certifying the store on its behalf is the same
+  // false proof that exit 4 was added to stop.
+  //
+  // NOT 4: 4 means a provider was REACHED and says the mirror is the last copy — never
+  // recoverable. An outage may be over in a second, and a caller that treats 4 as
+  // "this secret is dead" would retire a healthy token. That is why 6 exists.
+  assert.equal(r.code, 6,
+    `an outage read must be UNVERIFIED (6): 0 certifies an unconfirmed value, 4 claims a lost source of truth. rc=${r.code} stderr: ${JSON.stringify(r.err)}`);
+  // The value is still delivered — this is a verdict about evidence, not a refusal.
   assert.ok(r.out.includes(MIRROR_VALUE), `the mirror must still be served: ${JSON.stringify(r.out)}`);
-  assert.doesNotMatch(r.err, /ONLY remaining copy/i,
-    `the last-copy warning is for "provider says no", not "provider unreachable": ${JSON.stringify(r.err)}`);
+  assert.match(r.err, /UNVERIFIED/i, `must say what is actually known: ${JSON.stringify(r.err)}`);
+  assert.doesNotMatch(r.err, /ONLY remaining copy|no provider has/i,
+    `the last-copy wording belongs to "provider says no", never to "provider unreachable": ${JSON.stringify(r.err)}`);
+  // And the unverified state must not persist past the read that established it: the
+  // mirror is expired so the NEXT read asks again instead of coasting on it.
   writeMode("serving");
   run(["get", NAME, "--secrets"], { allowFail: true });   // re-seed for the cases below
   writeMode("dropped");
@@ -305,7 +323,10 @@ await t("(7) lookup carries the degraded state in its own output", () => {
 await t("(8) a HEALTHY read is untouched: exit 0, no degraded marker anywhere", () => {
   writeMode("serving");
   const g = run(["get", NAME, "--secrets"]);
-  assert.equal(g.code, 0, `healthy reads must stay exit 0: ${JSON.stringify(g)}`);
+  // This is also the recovery check: the previous case left the store mid-outage, so a
+  // 0 here means a revalidation that succeeded cleared the unverified state rather than
+  // leaving a stale mirror that keeps reporting 6 (or worse, silently serving at 0).
+  assert.equal(g.code, 0, `healthy reads must stay exit 0 (and an outage must not linger): ${JSON.stringify(g)}`);
   // NOT /degraded/: the refusal text deliberately contains that word ("it is DEGRADED,
   // a local mirror is NOT the provider's answer"), so a message-based check here would
   // pass vacuously. --vault is pinned by name in case (6) instead.
@@ -317,6 +338,58 @@ await t("(8) a HEALTHY read is untouched: exit 0, no degraded marker anywhere", 
   assert.equal(h.code, 0, `has on a backed mirror must stay exit 0: ${JSON.stringify(h)}`);
   assert.match(h.err, /still answers for it/, `the reassuring note stays where it is TRUE: ${JSON.stringify(h.err)}`);
   writeMode("dropped");
+});
+
+/* --------------------------------------------------------------------------
+ * The timeout (issue #18, same root: a silent provider used to be indistinguishable
+ * from a healthy long wait). PROVIDER_TIMEOUT_MS bounds the provider read; without it a
+ * provider that never settles hangs `f creds get` forever — measured on the unfixed
+ * tree, killed at 15s with nothing printed.
+ * ------------------------------------------------------------------------ */
+await t("(9) a provider that never answers yields UNVERIFIED (6) instead of hanging", () => {
+  writeMode("hang");
+  const t0 = Date.now();
+  const r = run(["get", NAME, "--secrets"], { allowFail: true });
+  const secs = (Date.now() - t0) / 1000;
+  assert.equal(r.code, 6,
+    `a silent provider is an unreachable provider, so it gets the unverified state. rc=${r.code}`);
+  assert.ok(r.out.includes(MIRROR_VALUE),
+    `the value is still served — a timeout is about evidence, not availability: ${JSON.stringify(r.out)}`);
+  // The fixture sets F_CREDS_PROVIDER_TIMEOUT_MS=1000, so a bounded read is fast. The
+  // bound is asserted as a CEILING with margin, not an equality: a fixed sleep would go
+  // red on a loaded CI box for reasons that have nothing to do with the timeout.
+  assert.ok(secs < 8, `must give up rather than hang; took ${secs.toFixed(1)}s`);
+  assert.match(r.err, /unreachable|UNVERIFIED|no answer/i, `must say nobody answered: ${JSON.stringify(r.err)}`);
+  writeMode("serving");
+  const back = run(["get", NAME, "--secrets"]);
+  assert.equal(back.code, 0, `a provider that starts answering again must heal the state. rc=${back.code}`);
+});
+
+await t("(10) a timeout is never recorded as a last-copy verdict", () => {
+  // Silence is not a denial. If a timeout were stored as a verdict, `f creds forget`
+  // would refuse a perfectly ordinary mirror for as long as the verdict lived, and
+  // `has` would call a healthy token a lost secret — a vault outage turning into
+  // permanent damage, which is the failure mode this whole change is built to avoid.
+  writeMode("hang");
+  run(["get", NAME, "--secrets"], { allowFail: true });
+  writeMode("serving");
+  const h = run(["has", NAME]);
+  assert.doesNotMatch(h.err, /LAST COPY|no provider has/i,
+    `a timeout left a last-copy verdict behind: ${JSON.stringify(h.err)}`);
+  const f = run(["forget", NAME]);
+  assert.equal(f.code, 0, `and forget would have refused an ordinary mirror. rc=${f.code} err=${JSON.stringify(f.err)}`);
+});
+
+await t("(11) the shipped timeout default is the documented 5000 ms", async () => {
+  // The value is part of the published contract (SKILL.md / README.md), and this file
+  // overrides it to 1000 to stay fast — which is exactly why the default needs its own
+  // assertion. Importing in a child keeps the override out of the measurement.
+  const r = spawnSync(process.execPath, ["-e",
+    'import("file://' + path.join(here, "..", "providers.js").replace(/\\/g, "/") + '")' +
+    '.then((m) => { console.log(m.PROVIDER_TIMEOUT_MS); process.exit(0); })'],
+    { encoding: "utf8", env: { ...process.env, F_CREDS_PROVIDER_TIMEOUT_MS: "" }, timeout: 20000 });
+  assert.equal(r.stdout.trim(), "5000",
+    `documented default is 5000ms; got ${JSON.stringify(r.stdout.trim())} ${r.stderr.slice(0, 200)}`);
 });
 
 /* ------------------------------------------------------------------ teardown */
